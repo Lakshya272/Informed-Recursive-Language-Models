@@ -1,73 +1,65 @@
-"""Prompt templates for M1 (Task-Structure & Depth Classifier) and M2 (Targeted Verification).
+"""Prompt templates for M1 (Task-Structure Classifier) and M2 (Targeted Intercept Checks).
 
-These prompt templates define the operational prompts used by Informed Recursion,
-free of benchmark-specific artifacts.
+These are literal prompt templates defined in the M1/M2 specification (m1_m2.md).
+Do not paraphrase or alter these templates.
 """
 
 # -------------------------------------------------------------------------
-# M1 Classifier Prompt
+# M1 Classifier Prompts
 # -------------------------------------------------------------------------
 
-M1_SYSTEM_PROMPT = """You are an expert query complexity and structure analyzer for recursive reasoning architectures.
-Analyze the user query and determine the minimal recursive execution depth required to answer it reliably.
+M1_SYSTEM_PROMPT = """You are a task-structure classifier for a long-context question-answering system. 
+You will see only the QUESTION being asked, plus lightweight metadata about the 
+context it will be answered from. You do NOT see the context itself — classify 
+based on what kind of answer-checking the question demands, not on the content 
+being searched.
 
-Routing Rules:
-- depth_0 (Flat Execution / No Sub-calls):
-  * Simple, direct factual lookup or short-context single-step retrieval.
-  * Queries that can be resolved in a single LLM generation without iterative inspection.
+Classify the question into exactly one of these four categories:
 
-- depth_1 (Single-Level Recursion):
-  * Multi-hop lookups over large contexts (e.g., standard document QA, localized code search).
-  * Direct constraint matching or filtering where sub-problems are independent and do not require iterative sub-querying.
+1. "nonmonotonic_predicate" — the question requires an EXACT count, an exact 
+   enumeration, or a pairwise/combinatorial matching condition where a single 
+   item's classification can flip the final answer (e.g. "how many X are there", 
+   "list all pairs where both satisfy exactly one of...", "what is the total 
+   number of..."). The defining test: if one borderline item were classified 
+   differently, would the final answer change? If yes, this category applies.
 
-- depth_2 (Deep / Hierarchical Recursion):
-  * Complex multi-predicate queries.
-  * Open-ended, multi-document exploratory search .
-  * Cross-file / multi-module dependency tracing or structural reasoning where each sub-call itself spawns further sub-examinations.
+2. "format_completeness" — the question requires a specific output format, 
+   exact notation, or a fully worked derivation where the FORM of the answer 
+   (not just its substance) is checked (e.g. "express as a fraction", "give the 
+   answer in the form X = ...", "provide the final SMILES string", proof-style 
+   or multi-step derivation questions where the last step must match a specific 
+   representation).
 
-Query to Analyze:
-{query}
+3. "evidence_grounded" — the question asks whether something is TRUE of a 
+   specific, checkable, external artifact (a codebase, a document set, a specific 
+   dataset) and could plausibly be answered incorrectly by a model using general 
+   background knowledge INSTEAD OF checking the artifact (e.g. "does this repo 
+   support X", "what does this codebase actually implement", "according to the 
+   provided documents, is X true").
 
-Respond in JSON:
-{
-  "reasoning": "Brief explanation of query predicate topology and branching requirements",
-  "assigned_depth": 0 | 1 | 2
-}"""
+4. "none" — the question doesn't clearly match any of the above (open-ended 
+   synthesis, opinion, simple lookup with no exactness/format/grounding risk).
 
-M1_USER_PROMPT_TEMPLATE = """{query}"""
+If a question could plausibly fit two categories, pick the one that determines 
+whether the FINAL answer is right or wrong, not a secondary property of the 
+question.
+
+Respond with ONLY valid JSON, no other text:
+{"category": "<one of the four labels above>", "confidence": "<low|medium|high>", "reasoning": "<one sentence>"}"""
+
+
+M1_USER_PROMPT_TEMPLATE = """QUESTION: {query_text}
+
+CONTEXT METADATA:
+- Total length: {context_total_length} characters
+- Number of chunks/entries: {num_chunks}
+- Context type: {context_type}"""
 
 
 # -------------------------------------------------------------------------
-# M2 Targeted Verification Prompts
+# M2 Intercept Prompts
 # -------------------------------------------------------------------------
 
-M2_TARGETED_VERIFICATION_PROMPT = """Your task is to inspect a candidate decision and determine whether it satisfies the required predicate or if it is a false positive / false negative.
-
-Task Context & Query:
-{task_query}
-
-Extracted Candidate Answer / Sub-Decision:
-{candidate_decision}
-
-Supporting Context / Evidence Snippet:
-{evidence_snippet}
-
-Verification Instructions:
-1. Identify the exact logical constraints demanded by the query.
-2. Verify whether the candidate decision is strictly supported by the evidence or if critical constraints were overlooked, hallucinated, or partially met.
-3. Check for borderline edge cases:
-   - For pair/relation tasks: Did both entities independently satisfy their respective predicates?
-   - For code/retrieval tasks: Does the selected code path or passage actually implement the requested behavior without conflicting side effects?
-
-Respond in JSON:
-{
-  "is_verified": true | false,
-  "confidence": 0.0 to 1.0,
-  "criticism": "Precise explanation if flawed, ambiguous, or ungrounded; otherwise rationale for confirmation",
-  "corrected_decision": "Corrected output if is_verified is false, or null if is_verified is true"
-}"""
-
-# Specialized intercept templates maintained for backward compatibility with harness intercepts
 M2_BOUNDARY_RECHECK_TEMPLATE = """Before finalizing, note: this question depends on an exact count or exact match 
 condition, where a single borderline classification can change the final answer. 
 The following item(s) were classified inconsistently across two independent 

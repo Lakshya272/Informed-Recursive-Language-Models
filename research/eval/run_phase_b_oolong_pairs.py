@@ -2,7 +2,6 @@
 """Phase B Official Runner: OOLONG-Pairs 64K with Contract Architecture (M1+M2).
 
 Evaluates all 20 quadratic aggregation tasks with dynamic depth and deterministic boundary checks.
-Project: rlm1-509413
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ BASELINE_PATH = (
     / "results"
     / "oolong"
     / "pairs"
-    / "20260915T054641Z__vertex_openai__oolong_pairs__ctx65536__d2__n20__prlm2-508607"
+    / "20260915T054641Z__vertex_openai__oolong_pairs__ctx65536__d2__n20__YOUR_GCP_PROJECT_ID"
     / "task_results.jsonl"
 )
 baseline_records: dict[int, dict[str, Any]] = {}
@@ -71,8 +70,8 @@ if BASELINE_PATH.exists():
 
 def main():
     parser = argparse.ArgumentParser(description="Phase B: OOLONG-Pairs 64K Contract Evaluation")
-    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", None), help="Google Cloud Vertex Project ID")
-    parser.add_argument("--model-name", default=os.getenv("MODEL_NAME", "gemini-1.5-pro"), help="Model name")
+    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", "YOUR_GCP_PROJECT_ID"))
+    parser.add_argument("--model-name", default=os.getenv("VERTEX_MODEL", "gemini-3.8-flash"))
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--depth", type=int, default=None, help="Explicitly force recursion depth (e.g. 1 or 2)")
     parser.add_argument("--disable-m1", action="store_true", help="Disable M1 complexity classifier and strategy nudge")

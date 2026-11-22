@@ -60,7 +60,7 @@ class _AnswerDict(dict):
 
 
 # =============================================================================
-# Safe Builtins and Air-Gapped Sandbox Guards
+# Builtins and execution guards
 # =============================================================================
 
 import builtins

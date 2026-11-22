@@ -55,16 +55,7 @@ def load_tasks(
         with open(data_path, "r", encoding="utf-8") as f:
             data = json.load(f)
     else:
-        print(f"Local LongBench-v2 dataset not found at {data_path}. Downloading from Hugging Face ('THUDM/LongBench-v2')...")
-        from datasets import load_dataset
-        ds = load_dataset("THUDM/LongBench-v2", split="train")
-        data = [dict(row) for row in ds]
-        try:
-            data_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(data_path, "w", encoding="utf-8") as f:
-                json.dump(data, f)
-        except Exception:
-            pass
+        raise FileNotFoundError(f"LongBench-v2 data file not found at: {data_path}")
 
     # LongBench-v2 has domain/category/task fields
     tasks: list[CodeQATask] = []

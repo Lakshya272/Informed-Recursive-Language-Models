@@ -1,215 +1,105 @@
-<h1 align="center" style="font-size:2.4em">
-<span>Informed Recursion for Recursive Language Models (<span style="color:orange">RLM</span>s)</span>
-</h1>
+# Informed Recursion: Code
 
-<p align="center" style="font-size:1.15em">
-<b>Official Anonymous Submission Repository for ICLR</b>
-</p>
+This repository contains the recursive language model implementation, query-structure routing, targeted-verification code, benchmark runners, and tests. The package is a cleaned copy of the research working tree: it omits datasets, experiment outputs, logs, credentials, virtual environments, and build artifacts.
 
-<p align="center">
-  <img src="media/informed_recursion_architecture.png" alt="Informed Recursion Framework Architecture" width="850"/>
-</p>
+The code in this package is the research working-tree implementation. It is not the later structured Gemini implementation. It is provided for inspection and independent execution; no result files or pretrained models are included.
 
-## Overview
+## Installation
 
-**Recursive Language Models (RLMs)** offer a task-agnostic inference paradigm that enables language models to examine, decompose, and recursively process near-infinite contexts via a programmatic Read-Eval-Print Loop (REPL) environment.
-
-However, a closer look at RLM performance reveals a sharp accuracy gap by task type: strong performance on existential and comparison queries, but a substantial drop on tasks that require an exact numerical count or combinatorial aggregation. We trace this to a specific failure mode:
-
-1. **Error amplification under combinatorial aggregation**: on tasks requiring pair formation or relational reasoning over long contexts (e.g., OOLONG-Pairs), ordinary classification errors near category boundaries — which existential queries can absorb — get amplified once those decisions feed into pairwise or exact-count aggregation.
-2. **Unnecessary recursion on flat lookups**: on tasks where local evidence from a small, fixed region of the context is already sufficient (e.g., CodeQA-style repository lookups), forcing deeper recursion can hurt rather than help.
-
-### The Informed Recursion Framework
-
-To address this, this repository implements **Informed Recursion**, a single-trajectory approach combining two lightweight mechanisms:
-* **Query-Structure Routing**: inspects the structure of the query before context processing and selects a recursion depth ($d \in \{0, 1, 2\}$) suited to that query, rather than using a single fixed depth for every task.
-* **Targeted Verification**: after the initial reasoning trajectory completes, selectively re-checks only the intermediate decisions that can materially affect the final aggregation (e.g., borderline classifications or conflicting evidence), and updates the result when verification disagrees with the initial reasoning. This is a single-pass, post-hoc check — not a runtime intercept — to keep the added inference cost bounded.
-
-Across our evaluations, Informed Recursion improves OOLONG-Pairs Overall F1 from 52.55% (vanilla RLM, Depth-0) to 78.31% — a gain of **+25.76 F1 points** (+49.0% relative) — with the largest gains concentrated on the hybrid, non-monotonic-predicate cohort (40.50% → 71.15%, **+30.65 F1 points**), while doing so at roughly the same per-task API cost as the Depth-1 baseline. See Tables 2–3 in the paper for the full breakdown across benchmarks and ablations.
-
----
-
-## Repository Structure
-
-```text
-informed-recursion-iclr/
-├── rlm/                      # Core Recursive Language Model library
-│   ├── clients/              # Multi-backend LLM clients (OpenAI, Anthropic, Gemini, Portkey)
-│   ├── core/                 # RLM engine, execution loop, subcall dispatch
-│   ├── environments/         # Execution environments (Local REPL, Docker, Daytona, Modal, etc.)
-│   ├── guardrails/           # Query-Structure Routing & Targeted Verification
-│   ├── logger/               # Structured execution trajectory loggers
-│   └── utils/                # Token utils, contract prompts, output parsing
-├── research/
-│   └── eval/                 # Official benchmark evaluation harnesses
-│       ├── codeqa.py                 # LongBench-v2 CodeQA loader & scorer
-│       ├── oolong.py                 # OOLONG single-document evaluation (131K, Table 2)
-│       ├── oolong_pairs.py           # OOLONG-Pairs combinatorial aggregation evaluation (Table 2 & 3)
-│       ├── run_browsecomp.py         # BrowseComp-Plus 150-query held-out generalization runner
-│       ├── run_scaling_sweep.py      # Context-length scaling sweep runner
-│       ├── run_phase_b_codeqa.py     # CodeQA evaluation with routing/verification ablations
-│       ├── run_phase_b_longcot.py    # LongCoT-mini multi-domain evaluation (Table 4)
-│       └── longcot_verifier/         # Self-contained programmatic verifiers for LongCoT
-├── examples/                 # Minimal standalone usage examples
-│   ├── informed_recursion_example.py # Basic Informed Recursion pipeline
-│   ├── quickstart.py                 # Basic RLM search quickstart
-│   └── custom_tools_example.py       # Custom tools integration
-├── data/                     # Evaluation datasets and contexts
-├── media/                    # Figures and architectural diagrams
-└── tests/                    # Unit and regression test suite
-```
-
-> **Scope note.** This library supports multiple backends, execution sandboxes, and context lengths for general use. The paper's reported numbers (Tables 2–5) use exactly one configuration throughout: a single model, a single sandboxed Python REPL environment, and the context sizes stated per benchmark (64K for OOLONG-Pairs, 131K for OOLONG, and the fixed per-instance file sets for CodeQA). See "Reproducing Paper Results" below for the exact commands and configuration used to generate each table.
-
----
-
-## Installation & Quickstart
-
-### Prerequisites
-- Python **3.11** or later.
-
-### Setup
+Python 3.11 or later is required. From the repository root:
 
 ```bash
-git clone <repository-url>
-cd informed-recursion-iclr
-pip install -e .
+python -m venv .venv
+# macOS/Linux: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[eval]"
 ```
 
-For evaluation dependencies (datasets, pyarrow):
-```bash
-pip install -e ".[eval]"
-```
-
-### Environment Configuration
-
-All results in the paper were produced using **GPT-5.6-Luna via Azure OpenAI**. Configure credentials accordingly:
+For LongCoT, install its optional verification dependencies:
 
 ```bash
-# Paper configuration: Azure OpenAI
-export AZURE_OPENAI_API_KEY="your-api-key"
-export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com/"
-export OPENAI_MODEL_NAME="gpt-5.6-luna"
-
-# Other supported backends (not used for reported results):
-# export OPENAI_API_KEY="your-api-key"          # OpenAI / OpenAI-compatible
-# export ANTHROPIC_API_KEY="your-anthropic-key" # Anthropic
-# export VERTEX_PROJECT_ID="your-project-id"    # Google Vertex AI
-# export VERTEX_MODEL="gemini-1.5-pro"
+python -m pip install -e ./third_party/longcot
 ```
 
-<!-- TODO(authors): confirm these two kwargs match the actual RLM() signature —
-     paper §5.3 specifies Medium reasoning effort for the root agent and Low
-     for recursive sub-agents; rename below if the library uses different
-     field names. -->
-
----
-
-## Using Informed Recursion
-
-You can enable Informed Recursion by passing `enable_routing=True` and `enable_verification=True` during initialization:
-
-```python
-from rlm import RLM
-
-# Instantiate RLM with Informed Recursion (Query-Structure Routing + Targeted Verification),
-# matching the paper's reported configuration (Section 5.3).
-rlm = RLM(
-    backend="azure_openai",
-    backend_kwargs={
-        "model_name": "gpt-5.6-luna",
-        "root_reasoning_effort": "medium",     # paper: Medium effort, root agent
-        "subcall_reasoning_effort": "low",     # paper: Low effort, recursive sub-agents
-    },
-    environment="local",
-    max_depth=2,                # allows up to depth-2 recursion when routing selects it
-    enable_routing=True,        # Query-Structure Routing
-    enable_verification=True,   # Targeted Verification
-    routing_mode="rules",       # rule-based predicate-topology routing
-    verbose=True,
-)
-
-context = "Your massive document collection, repository code, or book text..."
-query = "Identify all pairs of entities that co-occur across distinct sections with property X."
-
-completion = rlm.completion(
-    prompt=context,
-    root_prompt=query,
-)
-
-print(completion.response)
-
-# Inspect trajectory and mechanism metadata
-if completion.metadata and "routing_verification" in completion.metadata:
-    meta = completion.metadata["routing_verification"]
-    print("Routed depth:", meta.get("assigned_depth"))
-    print("Verification triggered:", meta.get("verification_fired"))
-```
-
-A complete runnable example is available at [`examples/informed_recursion_example.py`](examples/informed_recursion_example.py).
-
----
-
-## Reproducing Paper Results
-
-All benchmark evaluations reported in the paper can be executed using the standalone scripts in `research/eval/`. Each command below uses the paper's exact configuration (GPT-5.6-Luna, Azure OpenAI, Medium/Low reasoning effort).
-
-### 1. OOLONG-Pairs 64K (Table 2 & Table 3)
-```bash
-python -u research/eval/oolong_pairs.py --backend azure_openai --model-name gpt-5.6-luna
-```
-
-### 2. OOLONG 131K Single-Document (Table 2)
-```bash
-python -u research/eval/oolong.py --backend azure_openai --model-name gpt-5.6-luna --context-len 131k
-```
-
-### 3. LongBench-v2 CodeQA (Table 2)
-```bash
-python -u research/eval/run_phase_b_codeqa.py --backend azure_openai --model-name gpt-5.6-luna
-```
-
-### 4. LongCoT-mini Multi-Domain Reasoning (Table 4)
-```bash
-python -u research/eval/run_phase_b_longcot.py --backend azure_openai --model-name gpt-5.6-luna
-```
-
-### 5. BrowseComp-Plus Held-Out Generalization
-```bash
-python -u research/eval/run_browsecomp.py --method informed_recursion --num-queries 150 --backend azure_openai --model-name gpt-5.6-luna
-```
-
-### 6. Context-Length Scaling Sweep (supplementary)
-```bash
-# OOLONG-Pairs with Informed Recursion, at a given context length:
-python -u research/eval/run_scaling_sweep.py --benchmark pairs --context-len 64k --method informed_recursion
-
-# OOLONG single-document with vanilla RLM Depth-1, at a given context length:
-python -u research/eval/run_scaling_sweep.py --benchmark oolong --context-len 128k --method vanilla_d1
-```
-
-<!-- TODO(authors): double-check flag names (--model-name vs --model, --backend
-     values, etc.) against the actual argparse definitions in each script —
-     these should match exactly what was run to produce the paper's tables. -->
-
----
-
-## Running Tests
-
-Run the test suite to verify installation and mechanism correctness:
+Model calls incur provider charges. For an OpenAI-compatible endpoint, set `OPENAI_API_KEY` and, if using a custom endpoint, `OPENAI_BASE_URL`. Pass `--backend openai`, the deployment name, and endpoint options supported by the runner. For Vertex AI, authenticate with Google Application Default Credentials and set `VERTEX_PROJECT_ID`; also set `VERTEX_LOCATION` if not using the global endpoint:
 
 ```bash
-pytest tests/test_routing_verification.py
-pytest tests/test_imports.py
+gcloud auth application-default login
+# macOS/Linux: export VERTEX_PROJECT_ID=your-project-id
+# Windows PowerShell: $env:VERTEX_PROJECT_ID="your-project-id"
 ```
 
-<!-- TODO(authors): confirm test file name — original README referenced
-     tests/test_guardrails_m1_m2.py; renamed here to match the
-     Query-Structure Routing / Targeted Verification terminology used in the
-     paper. Point this back at the real file name. -->
+The chosen project must have Vertex AI enabled, billing configured, and permission to invoke the chosen model. No credentials or cloud project are supplied in this package.
 
----
+## Obtain benchmark data
 
-## Citation & Anonymous Submission
+Datasets are not distributed here. Consult the upstream licenses and dataset cards before downloading.
 
-This code is provided as part of the supplementary material for anonymous review at ICLR. Please refer to the main conference paper for complete theoretical derivations and full experimental analysis.
+### OOLONG and OOLONG-Pairs
+
+The OOLONG single-document loader downloads the relevant [OOLONG-synth](https://huggingface.co/datasets/oolongbench/oolong-synth) validation shard into a local cache on first use. To reproduce a fixed dataset revision, obtain and pin the relevant upstream dataset snapshot rather than relying on a moving default.
+
+The 64K Pairs runner expects `oolong_64k_context_0.json` at the repository root. Prepare it from the public labeled validation data:
+
+```bash
+python scripts/prepare_oolong_pairs.py
+```
+
+The preparation script streams the dataset from Hugging Face and selects `trec_coarse`, 65,536-token context, source row `16000203`, from revision `81d2f8d9349f6ff329d695f9be494051e9f05cb9`. It writes the raw and labeled contexts expected by the loader. The labeled context is used for evaluation; do not provide it to the model. Streaming the validation split can require a substantial download. The upstream [OOLONG-Pairs dataset](https://huggingface.co/datasets/mit-oasys/oolong-pairs) provides task references and official answer artifacts.
+
+### CodeQA
+
+Obtain the [LongBench-v2 dataset](https://huggingface.co/datasets/zai-org/LongBench-v2) separately and place `data.json` at `data/longbench_v2/data.json`. The CodeQA loader filters the appropriate tasks.
+
+### LongCoT-mini
+
+The package includes the MIT-licensed LongCoT verification source in `third_party/longcot`, but not its data. Obtain the five `easy.json` files from the [upstream LongCoT repository](https://github.com/LongHorizonReasoning/longcot) and place them at `third_party/longcot/src/data/{logic,math,cs,chemistry,chess}/easy.json`. Alternatively, set `LONGCOT_ROOT` to a complete compatible upstream checkout. The bundled upstream code is pinned in `third_party/longcot/UPSTREAM.md`; its equivalence to the historical experiment's external checkout has not been established.
+
+## Benchmark runners
+
+Inspect runner arguments before launching a paid evaluation:
+
+```bash
+python -m research.eval.run_phase_b_oolong_pairs --help
+python -m research.eval.run_phase_b_oolong_131k --help
+python -m research.eval.run_phase_b_codeqa --help
+python -m research.eval.run_phase_b_longcot --help
+```
+
+For example, after preparing OOLONG-Pairs data and authenticating, a Vertex run can be configured with:
+
+```bash
+python -m research.eval.run_phase_b_oolong_pairs --backend vertex --project-id YOUR_GCP_PROJECT_ID --model-name gemini-3.8-flash --task-indices 1,2 --output-dir results/example_pairs
+```
+
+Use a fresh output directory for each condition. The Pairs runner accepts `--depth`, `--disable-m1`, `--disable-m2`, and `--disable-m1-m2`; inspect the other runners' help for their respective arguments. The original scripts configure medium root reasoning and low subcall reasoning where supported by the selected provider.
+
+### Interpretation and known limitations
+
+- The existing Pairs Phase-B runner expects a separately saved baseline at a legacy path. If absent, its baseline and paired-delta fields default to zero; those fields should not be interpreted as a measured comparison. The treatment score is computed from the task's predicted and gold pairs.
+- The historical M2 implementation provides a one-shot intercept; enabling M2 does not establish that any particular intermediate classification was verified or changed. Inspect the implementation and trajectories before making intervention-level claims.
+- The `m2_changed_answer` field in the paired comparison is a comparison between separate baseline and treatment answers; it is not by itself evidence of a verifier correction.
+- The OOLONG 131K Phase-B runner uses an OpenAI-oriented prompt suffix even if a different backend is selected. Check provider-specific prompt compatibility before using it with Vertex.
+- Local REPL execution and prompt restrictions do not provide operating-system network isolation. Use an appropriately isolated environment if required by your evaluation.
+- Experiment outputs are intentionally absent, and this package alone cannot reproduce historical result tables without the corresponding datasets, provider access, and execution artifacts.
+
+## Local checks
+
+```bash
+python -m compileall -q rlm research tests
+python -m pytest tests/test_types.py tests/test_parsing.py tests/test_imports.py
+```
+
+The full suite includes optional-environment and provider-specific tests. See `tests/README.md` and the code for their requirements.
+
+In local offline checks, the three test modules above passed 71 tests with three skips; the guardrail, LM-handler, and trajectory modules passed 23 tests when run separately. Running those groups together produced two guardrail failures caused by test-order-dependent module reloading. One additional test in `research/tests/test_vertex_gemini.py` fails against the current client configuration, both in this copy and in the source working tree. Provider access and complete benchmark executions were not tested as part of this package preparation.
+
+## Code layout
+
+- `rlm/`: execution core, model clients, environments, prompts, and guardrails.
+- `research/eval/`: benchmark loaders, scoring, and experimental runners.
+- `tests/` and `research/tests/`: local tests.
+- `examples/`, `docs/`, and `visualizer/`: usage examples and supporting tools.
+- `third_party/longcot/`: upstream LongCoT verifier source and license; no data.
+
+The original RLM code is distributed under the MIT license in `LICENSE`. The bundled LongCoT code retains its separate license in `third_party/longcot/LICENSE`.

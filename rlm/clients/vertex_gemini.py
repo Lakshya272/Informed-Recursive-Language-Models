@@ -25,7 +25,7 @@ from rlm.core.types import ModelUsageSummary, UsageSummary
 
 load_dotenv()
 
-DEFAULT_VERTEX_PROJECT_ID = os.getenv("VERTEX_PROJECT_ID", "dark-bindery-507417-t6")
+DEFAULT_VERTEX_PROJECT_ID = os.getenv("VERTEX_PROJECT_ID", "YOUR_GCP_PROJECT_ID")
 DEFAULT_VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "global")
 DEFAULT_VERTEX_MODEL = "gemini-3.8-flash"
 DEFAULT_VERTEX_ACCESS_TOKEN = os.getenv("VERTEX_ACCESS_TOKEN") or os.getenv(
@@ -185,7 +185,7 @@ class VertexGeminiClient(BaseLM):
         self.malformed_retries = max(0, int(malformed_retries))
         self.malformed_retry_delay = max(0.0, float(malformed_retry_delay))
 
-        # An explicit token is useful for a short smoke test or API-key based auth.
+
         # If api_key is explicitly passed, use it. Otherwise, default to ADC (OAuth)
         # to avoid picking up mismatched API keys from ambient .env files.
         self._static_access_token = api_key

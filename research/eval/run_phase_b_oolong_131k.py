@@ -31,9 +31,9 @@ The context dataset is already pre-loaded into the Python variable `context` in 
 
 def main():
     parser = argparse.ArgumentParser(description="Phase B: OOLONG Single-Doc Contract Evaluation")
-    parser.add_argument("--model-name", default=os.getenv("OPENAI_MODEL_NAME", "gpt-4o"))
-    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", None))
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", None))
+    parser.add_argument("--model-name", default="gpt-5.6-luna")
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--base-url", default=None)
     parser.add_argument("--backend", default="openai", choices=["openai", "vertex"])
     parser.add_argument("--dataset-name", default="trec_coarse")
     parser.add_argument("--context-len", type=int, default=131072)

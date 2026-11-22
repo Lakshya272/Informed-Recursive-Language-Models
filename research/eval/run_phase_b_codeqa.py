@@ -2,7 +2,6 @@
 """Phase B Official Runner: LongBench-v2 CodeQA Full 50 Tasks with Contract Architecture.
 
 Evaluates RLM with M1/M2 (Grounded Evidence Preference, dynamic depth) on all 50 repository comprehension tasks.
-Project: rlm3-509414
 """
 
 from __future__ import annotations
@@ -48,8 +47,8 @@ The context dataset is already pre-loaded into the Python variable `context` in 
 
 def main():
     parser = argparse.ArgumentParser(description="Phase B: CodeQA Full 50 Tasks Contract Evaluation")
-    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", None), help="Google Cloud Vertex Project ID")
-    parser.add_argument("--model", default=os.getenv("MODEL_NAME", "gemini-1.5-pro"), help="Model name")
+    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", "YOUR_GCP_PROJECT_ID"))
+    parser.add_argument("--model", default="gemini-3.8-flash")
     parser.add_argument("--backend", default="vertex", choices=["vertex", "openai"], help="Backend provider")
     parser.add_argument("--base-url", default=None, help="Base URL for OpenAI-compatible endpoint")
     parser.add_argument("--api-key", default=None, help="API key")

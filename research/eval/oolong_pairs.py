@@ -19,9 +19,7 @@ from typing import Any, Callable
 
 import dateutil.parser
 
-DEFAULT_DATA_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "oolong_pairs_contexts" / "oolong_32k_context_0.json"
-if not DEFAULT_DATA_PATH.exists():
-    DEFAULT_DATA_PATH = Path("oolong_32k_context_0.json")
+DEFAULT_DATA_PATH = Path("oolong_32k_context_0.json")
 
 
 @dataclass(frozen=True)

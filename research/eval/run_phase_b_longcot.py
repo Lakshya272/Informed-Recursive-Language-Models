@@ -2,7 +2,6 @@
 """Phase B Official Runner: LongCoT-mini Full 50 Tasks with Contract Architecture.
 
 Evaluates RLM with M1/M2 (SymPy AST, RDKit valence, dynamic depth) on all 50 questions across 5 domains.
-Project: rlm1-509318
 """
 
 from __future__ import annotations
@@ -26,9 +25,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from research.eval.longcot_verifier.src._types import Question, VerifyOptions
-from research.eval.longcot_verifier.src._verifier import verify
-from research.eval.longcot_verifier.src._parsing import extract_solution
+LONGCOT_SRC = Path(os.environ.get("LONGCOT_ROOT", str(REPO_ROOT / "third_party" / "longcot")))
+
+sys.path.insert(0, str(LONGCOT_SRC))
+from src._types import Question, VerifyOptions
+from src._verifier import verify
+from src._parsing import extract_solution
 
 from research.eval.run_longcot import load_longcot_questions
 from rlm.core.rlm import RLM
@@ -93,9 +95,9 @@ def _try_extract_unevaluated_answer(text: str) -> str | None:
 
 def main():
     parser = argparse.ArgumentParser(description="Phase B: LongCoT-mini Full Evaluation")
-    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", None), help="Google Cloud Vertex Project ID")
-    parser.add_argument("--model", default=os.getenv("MODEL_NAME", "gemini-1.5-pro"), help="Model name")
-    parser.add_argument("--api-key", default=os.getenv("API_KEY", None), help="API key")
+    parser.add_argument("--project-id", default=os.getenv("VERTEX_PROJECT_ID", "YOUR_GCP_PROJECT_ID"))
+    parser.add_argument("--model", default="gemini-3.8-flash")
+    parser.add_argument("--api-key", default=None)
     parser.add_argument("--depth", type=int, default=None, help="Explicitly force recursion depth (e.g. 1)")
     parser.add_argument("--backend", default="vertex", choices=["vertex", "openai"], help="Backend provider ('vertex' or 'openai')")
     parser.add_argument("--base-url", default=None, help="Base URL for OpenAI-compatible endpoint")

@@ -71,13 +71,7 @@ class VerbosePrinter:
             enabled: Whether verbose printing is enabled. If False, all methods are no-ops.
         """
         self.enabled = enabled
-        if enabled:
-            import sys
-            # Avoid UnicodeEncodeError on legacy Windows console encodings
-            legacy_windows = sys.platform == "win32" and getattr(sys.stdout, "encoding", "").lower() in ("cp1252", "ascii")
-            self.console = Console(legacy_windows=legacy_windows, force_terminal=True if not legacy_windows else None)
-        else:
-            self.console = None
+        self.console = Console() if enabled else None
         self._iteration_count = 0
 
     def print_header(

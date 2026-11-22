@@ -187,6 +187,7 @@ def run_oolong_single_sweep(
     base_url: str,
     api_key: str,
     out_dir: Path,
+    task_range: Optional[str] = None,
 ) -> Tuple[float, float]:
     out_dir.mkdir(parents=True, exist_ok=True)
     results_file = out_dir / "task_results.jsonl"
@@ -202,9 +203,16 @@ def run_oolong_single_sweep(
                     except Exception:
                         pass
 
-    tasks = load_stratified_oolong_tasks(context_len)
+    all_tasks = load_stratified_oolong_tasks(context_len)
+    if task_range:
+        parts = [int(p.strip()) for p in task_range.split(":")]
+        start_idx = parts[0] - 1
+        end_idx = parts[1]
+        tasks = all_tasks[start_idx:end_idx]
+    else:
+        tasks = all_tasks
     print(f"\n================================================================================")
-    print(f"RUNNING OOLONG SINGLE-DOC {context_len.upper()} [{method.upper()}] (N={len(tasks)})")
+    print(f"RUNNING OOLONG SINGLE-DOC {context_len.upper()} [{method.upper()}] (N={len(tasks)}/{len(all_tasks)})")
     print(f"================================================================================")
 
     client = OpenAI(api_key=api_key, base_url=base_url)
@@ -222,7 +230,7 @@ def run_oolong_single_sweep(
 
         t0 = time.time()
         if method == "base_llm":
-            # Standard context limit handling for baseline zero-shot prompting
+            # Context length limit check: gpt-5.6-luna has 128k context
             clen = CONTEXT_LEN_MAP[context_len]
             if clen > 131072:
                 raw_ans = "BadRequestError: context_length_exceeded"
@@ -384,10 +392,7 @@ def run_oolong_pairs_sweep(
 
     # Load task queries from oolong_pairs
     from research.eval.oolong_pairs import load_pairs_tasks
-    ref_file = REPO_ROOT / "data" / "oolong_pairs_contexts" / "oolong_32k_context_0.json"
-    if not ref_file.exists():
-        ref_file = REPO_ROOT / "oolong_32k_context_0.json"
-    ref_tasks = {t.task_id: t for t in load_pairs_tasks(ref_file)}
+    ref_tasks = {t.task_id: t for t in load_pairs_tasks(REPO_ROOT / "oolong_32k_context_0.json")}
 
     # Select stratified tasks (5 tasks for >= 512k, 10 tasks for < 512k)
     active_pairs_tasks = STRATIFIED_PAIRS_TASKS_HALVED if CONTEXT_LEN_MAP[context_len] >= 524288 else STRATIFIED_PAIRS_TASKS
@@ -541,9 +546,10 @@ def main():
     parser.add_argument("--benchmark", choices=["pairs", "oolong"], required=True)
     parser.add_argument("--context-len", choices=["32k", "64k", "128k", "256k", "512k", "1m", "2m", "4m"], required=True)
     parser.add_argument("--method", choices=["base_llm", "vanilla_d1", "informed_recursion"], required=True)
-    parser.add_argument("--model-name", default=os.getenv("OPENAI_MODEL_NAME", "gpt-4o"))
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", None), help="Custom base URL if using Azure or custom endpoint")
-    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", None), help="API key for model access")
+    parser.add_argument("--model-name", default="gpt-5.6-luna")
+    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", ""))
+    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", ""))
+    parser.add_argument("--task-range", default=None, help="Task slice in format 'start:end' (1-indexed, e.g. '1:6' or '7:12')")
     parser.add_argument("--output-dir", default="results/luna_eval/sweep")
     args = parser.parse_args()
 
@@ -555,7 +561,7 @@ def main():
         print(f"\n--> FINISHED {args.benchmark.upper()} {args.context_len} {args.method.upper()}: F1={mean_score*100:.2f}% | Cost=${mean_cost:.4f}")
     else:
         mean_score, mean_cost = run_oolong_single_sweep(
-            args.context_len, args.method, args.model_name, args.base_url, args.api_key, out_dir
+            args.context_len, args.method, args.model_name, args.base_url, args.api_key, out_dir, task_range=args.task_range
         )
         print(f"\n--> FINISHED {args.benchmark.upper()} {args.context_len} {args.method.upper()}: Accuracy={mean_score*100:.2f}% | Cost=${mean_cost:.4f}")
 

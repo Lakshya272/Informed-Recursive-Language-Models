@@ -2,7 +2,7 @@
 """Run evaluation on LongCoT-mini across Depth-0, Depth-1, and Depth-2.
 
 Paper-aligned evaluation strictly reproducing the RLM benchmark on LongCoT-mini
-without decomposition hints, with depth-wise prompting, tool gating, and air-gapped sandboxing.
+without decomposition hints, with depth-wise prompting, and tool gating.
 """
 
 from __future__ import annotations
@@ -21,9 +21,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from research.eval.longcot_verifier.src._types import Question, VerifyOptions
-from research.eval.longcot_verifier.src._verifier import verify
-from research.eval.longcot_verifier.src._parsing import extract_solution
+# Register longcot package from scratch/longcot
+LONGCOT_SRC = Path(os.environ.get("LONGCOT_ROOT", str(REPO_ROOT / "third_party" / "longcot")))
+
+sys.path.insert(0, str(LONGCOT_SRC))
+from src._types import Question, VerifyOptions
+from src._verifier import verify
+from src._parsing import extract_solution
 
 from rlm.core.rlm import RLM
 from rlm.logger.rlm_logger import RLMLogger
@@ -34,8 +38,8 @@ from rlm.utils.prompts import (
 )
 from research.eval.trajectory import summarize_trajectory
 
-DEFAULT_VERTEX_MODEL = os.getenv("VERTEX_MODEL", "gemini-1.5-pro")
-DEFAULT_VERTEX_PROJECT_ID = os.getenv("VERTEX_PROJECT_ID", None)
+DEFAULT_VERTEX_MODEL = "google/gemini-3.8-flash"
+DEFAULT_VERTEX_PROJECT_ID = "YOUR_GCP_PROJECT_ID"
 
 GEMINI_HARDENED_SUFFIX = """
 Output-format constraint:
@@ -217,7 +221,7 @@ def load_longcot_questions(domains: list[str], num_per_domain: int) -> list[Ques
     target_domains = all_domains if "all" in domains else [d for d in domains if d in all_domains]
     
     questions: list[Question] = []
-    data_root = Path(__file__).resolve().parent / "longcot_verifier" / "src" / "data"
+    data_root = LONGCOT_SRC / "src" / "data"
     
     for dom in target_domains:
         json_path = data_root / dom / "easy.json"

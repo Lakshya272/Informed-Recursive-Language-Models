@@ -98,13 +98,7 @@ def build_or_load_manifest(seed: int = 42, num_queries: int = 150, num_docs: int
         if len(files) >= num_queries:
             return files[:3] if pilot else files
 
-    manifest_path = REPO_ROOT / "data" / f"browsecomp_manifest_seed{seed}_n{num_queries}.json"
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    if manifest_path.exists():
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data[:3] if pilot else data
-
     print(f"Loading full BrowseComp-Plus dataset to create reproducible manifest (seed={seed})...")
     ds = load_dataset("timchen0618/browsecomp-plus-benchmark", split="train")
 
@@ -161,9 +155,9 @@ def main():
     except Exception:
         pass
     parser = argparse.ArgumentParser(description="BrowseComp-Plus Generalization Evaluation")
-    parser.add_argument("--model-name", default=os.getenv("OPENAI_MODEL_NAME", "gpt-4o"))
-    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", None), help="OpenAI / Azure OpenAI API key")
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", None), help="Custom base URL endpoint if applicable")
+    parser.add_argument("--model-name", default="gpt-5.6-luna")
+    parser.add_argument("--api-key", default=os.getenv("AZURE_OPENAI_API_KEY", ""))
+    parser.add_argument("--base-url", default=os.getenv("AZURE_OPENAI_BASE_URL", ""))
     parser.add_argument("--method", default="informed_recursion", choices=["vanilla_d1", "informed_recursion"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-queries", type=int, default=150)
