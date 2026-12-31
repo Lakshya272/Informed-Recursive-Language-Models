@@ -481,6 +481,9 @@ class RLM:
             # Root REPL cells (for the verifier) and sub-call counts by type.
             cells: list[dict[str, Any]] = []
             call_counts: dict[str, int] = {"llm_query": 0, "rlm_query": 0}
+            # rlm_query runs on clients outside this handler (child RLMs, max-depth
+            # fallbacks), so their usage must be added to the handler's usage.
+            child_usage: list[UsageSummary] = []
             verification = None  # VerificationRecord once the verifier has run
             verifier_calls_at_bounce = 0
 
@@ -498,6 +501,8 @@ class RLM:
                     for call in (result.rlm_calls if result else []) or []:
                         key = call.call_type or "llm_query"
                         call_counts[key] = call_counts.get(key, 0) + 1
+                        if key == "rlm_query" and call.usage_summary is not None:
+                            child_usage.append(call.usage_summary)
 
             def _finish_records(final_text: str | None, turns_used: int) -> None:
                 if verification is None:
@@ -513,6 +518,7 @@ class RLM:
 
             def _result(final_text: str | None, turns_used: int, time_end: float, usage):
                 _finish_records(final_text, turns_used)
+                usage = UsageSummary.merge(usage, *child_usage)
                 traj_metadata = self.logger.get_trajectory() if self.logger else None
                 if traj_metadata is not None:
                     traj_metadata["coverage_at_final"] = coverage_at_final
