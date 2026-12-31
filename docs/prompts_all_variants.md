@@ -1,5 +1,5 @@
 # RLM Prompt Reference — All Variants
-> **Source of truth**: `rlm/utils/prompts.py`, `rlm/guardrails/prompts.py`, `rlm/guardrails/m1_classifier.py`  
+> **Source of truth**: `rlm/utils/prompts.py`, `rlm/guardrails/prompts.py`  
 > Last audited: 2026-09-23
 
 ---
@@ -16,14 +16,8 @@
    - 3b. [Depth 1 — Contract Variant](#3b-depth-1--contract-variant)
    - 3c. [Depth 2 — Contract Variant + Overlapping-Chunk Example](#3c-depth-2--contract-variant--overlapping-chunk-example)
 4. [Output-Format Constraint Suffix (GEMINI_HARDENED_SUFFIX)](#4-output-format-constraint-suffix-gemini_hardened_suffix)
-5. [M1 Task-Structure Classifier](#5-m1-task-structure-classifier)
-   - 5a. [M1 System Prompt](#5a-m1-system-prompt)
-   - 5b. [M1 User Prompt Template](#5b-m1-user-prompt-template)
-   - 5c. [M1 Strategy Nudges (depth-aware)](#5c-m1-strategy-nudges-depth-aware)
-6. [M2 Intercept Templates](#6-m2-intercept-templates)
-   - 6a. [Boundary Recheck (nonmonotonic_predicate)](#6a-boundary-recheck-nonmonotonic_predicate)
-   - 6b. [Format Check (format_completeness)](#6b-format-check-format_completeness)
-   - 6c. [Evidence Preference (evidence_grounded)](#6c-evidence-preference-evidence_grounded)
+5. [Query-Structure Router](#5-query-structure-router)
+6. [Targeted Verifier](#6-targeted-verifier)
 7. [Conflict Audit](#7-conflict-audit)
 
 ---
@@ -37,8 +31,8 @@
 
 **Shared infrastructure appended to all Phase B runs:**
 - `GEMINI_HARDENED_SUFFIX` — output format constraint (Section 4)
-- M1 strategy nudge injected as a user turn after the first REPL exchange (Section 5c)
-- M2 intercept injected as a one-shot user turn when the first draft answer is ready (Section 6)
+- Router advisory injected as a user turn before the first REPL turn, when enabled (Section 5)
+- Verifier message injected once as a user turn when the first draft answer is sent back (Section 6)
 
 Rendered sizes: D0=3,260 chars | Paper D1=5,981 chars | Paper D2=7,620 chars | Contract D1=5,879 chars | Contract D2=8,283 chars
 
@@ -477,219 +471,37 @@ performed strictly in-memory on the provided `context` variable and through
 
 ---
 
-## 5. M1 Task-Structure Classifier
+## 5. Query-Structure Router
 
-> Runs **once per task**, before the RLM loop starts. Uses only the query text + lightweight metadata; does NOT see the context payload. Mode can be `"rules"` (zero-cost regex) or `"llm"` (prompted LM call using the prompts below).
+> Source: `ROUTER_SYSTEM_PROMPT`, `ROUTER_USER_TEMPLATE`, and the `ADVISORY_*` strings in `rlm/guardrails/prompts.py`; logic in `rlm/guardrails/router.py`.
 
----
+The router makes one structured LLM call per task before the REPL is created. It sees only the question and the context's type, length, and item count; the context text is shown only if `preview_chars > 0`. The reply is JSON `{category, confidence, rationale}`. A fixed policy maps the category to a depth (`DEFAULT_DEPTH_POLICY`). An invalid reply is retried once with a repair message; if that also fails the decision is a recorded `fallback` to the `none` depth. The regex rules (`classify_query_rules`) are a separate `mode="rules"` baseline and never act as a silent fallback.
 
-### 5a. M1 System Prompt
+When `apply_advisory=True`, a task-agnostic `[Routing note]` user message follows the metadata message. It mentions `rlm_query` only when the routed depth is >= 2.
 
-> Used when `m1_mode="llm"` in the RLM constructor.
-
-```
-You are a task-structure classifier for a long-context question-answering
-system. You will see only the QUESTION being asked, plus lightweight metadata
-about the context it will be answered from. You do NOT see the context itself
-— classify based on what kind of answer-checking the question demands, not on
-the content being searched.
-
-Classify the question into exactly one of these four categories:
-
-1. "nonmonotonic_predicate" — the question requires an EXACT count, an exact
-   enumeration, or a pairwise/combinatorial matching condition where a single
-   item's classification can flip the final answer (e.g. "how many X are
-   there", "list all pairs where both satisfy exactly one of...", "what is the
-   total number of..."). The defining test: if one borderline item were
-   classified differently, would the final answer change? If yes, this
-   category applies.
-
-2. "format_completeness" — the question requires a specific output format,
-   exact notation, or a fully worked derivation where the FORM of the answer
-   (not just its substance) is checked (e.g. "express as a fraction", "give
-   the answer in the form X = ...", "provide the final SMILES string",
-   proof-style or multi-step derivation questions where the last step must
-   match a specific representation).
-
-3. "evidence_grounded" — the question asks whether something is TRUE of a
-   specific, checkable, external artifact (a codebase, a document set, a
-   specific dataset) and could plausibly be answered incorrectly by a model
-   using general background knowledge INSTEAD OF checking the artifact
-   (e.g. "does this repo support X", "what does this codebase actually
-   implement", "according to the provided documents, is X true").
-
-4. "none" — the question doesn't clearly match any of the above (open-ended
-   synthesis, opinion, simple lookup with no exactness/format/grounding risk).
-
-If a question could plausibly fit two categories, pick the one that determines
-whether the FINAL answer is right or wrong, not a secondary property of the
-question.
-
-Respond with ONLY valid JSON, no other text:
-{"category": "<one of the four labels above>", "confidence": "<low|medium|high>", "reasoning": "<one sentence>"}
-```
+The previous M1 classifier (regex rules with benchmark-name metadata, depth chosen by matching words in its own explanation) was removed; see `research/legacy/README.md`.
 
 ---
 
-### 5b. M1 User Prompt Template
+## 6. Targeted Verifier
 
-```
-QUESTION: {query_text}
+> Source: `VERIFIER_SYSTEM_PROMPT`, `VERIFIER_CHECKLISTS`, `VERIFIER_USER_TEMPLATE`, `VERIFIER_BOUNCE_TEMPLATE` in `rlm/guardrails/prompts.py`; logic in `rlm/guardrails/verifier.py`.
 
-CONTEXT METADATA:
-- Total length: {context_total_length} characters
-- Number of chunks/entries: {num_chunks}
-- Context type: {context_type}
-```
+On the first submission, the verifier runs these stages in order. The first stage that finds problems sends the answer back once:
 
----
+1. **Sanity** (all categories): empty answer, error text, or an unevaluated `{name}` template where `name` is a live REPL variable.
+2. **Deterministic** (routed categories): JSON that does not parse when the question asks for JSON; SMILES rejected by RDKit when the question asks for SMILES and RDKit is installed.
+3. **LLM checklist** (routed categories): one call with the question, the draft, a category checklist, and the most recent REPL cells. The reply is JSON `{verdict, issues}`.
 
-### 5c. M1 Strategy Nudges (depth-aware)
+The bounce message (`VERIFIER_BOUNCE_TEMPLATE`) lists the issues and states that there is no further verification. A verifier error or an unparseable verdict never causes a bounce. The full record (draft answer, issues, final answer, `answer_changed`) is returned in `RLMChatCompletion.verification`.
 
-> Injected as a **user turn** in `message_history` after the first iteration, when `m1_res.is_active_for_m2 == True`. The nudge is always consistent with `suggested_depth` — we never instruct the model to avoid a tool that the depth allocation grants.
-
-#### Category: `nonmonotonic_predicate` — depth 2 (OOLONG-Pairs, combinatorial enumeration)
-
-```
-[STRATEGY ADVISORY: Quadratic Pair Aggregation — Depth-2 Mode]
-This query requires exhaustive combinatorial pair enumeration over a large
-context. Strategy:
-(1) Use local REPL code to parse and filter user records — do not guess.
-(2) Use overlapping context chunks (e.g. stride of 200 chars overlap) to
-    avoid splitting records at chunk boundaries.
-(3) Collect ALL candidate items per user before computing pairs — enumerate
-    pairs in a nested Python loop, not in an LLM call.
-(4) Err on the side of INCLUSION for borderline matches (a missed pair costs
-    more than a spurious one in this dataset).
-(5) rlm_query is available for complex sub-classification tasks where a single
-    llm_query would be unreliable.
-```
-
-#### Category: `nonmonotonic_predicate` — depth 1 (simple count / aggregation)
-
-```
-[STRATEGY ADVISORY: Exact Count / Record Aggregation — Depth-1 Mode]
-This query requires exact count or combinatorial matching over records.
-Strategy: Use local REPL loops and batching to filter items programmatically.
-For borderline items, err on the side of inclusion rather than strict
-exclusion. Verify final counts in Python code before submitting.
-```
-
-#### Category: `format_completeness` (LongCoT math/chemistry/logic)
-
-```
-[STRATEGY ADVISORY: Symbolic / Exact Format Contract]
-This query requires an exact output format (e.g. SMILES, JSON, fraction,
-LaTeX). Strategy: Compute the answer value in Python first, then format it to
-the required representation. For SMILES, canonicalize via RDKit if available.
-For math, prefer plain-text notation (sqrt(x), a/b) unless LaTeX is explicitly
-required. Set answer["content"] to the final formatted value — not to an
-unevaluated f-string or code block.
-```
-
-#### Category: `evidence_grounded` (CodeQA, codebase verification)
-
-```
-[STRATEGY ADVISORY: Grounded File Inspection Contract]
-This query tests facts about an external codebase or document set. Strategy:
-Directly inspect the context via grep/search in the REPL. Prioritize local
-grounded evidence over recalled knowledge. Do not hallucinate file paths or
-function names — verify each claim in code.
-```
-
-#### Category: `none` (fallback)
-
-```
-[STRATEGY ADVISORY: Exploratory Reasoning]
-Proceed with iterative decomposition. Break the problem into self-contained
-sub-tasks and delegate via llm_query or rlm_query as appropriate.
-```
-
----
-
-## 6. M2 Intercept Templates
-
-> Each is a **one-shot injection**: fires at most once per task, as a user turn prepended to the message history when the model first submits `answer["ready"] = True`. After injection, whatever the model returns is accepted as final (**no second bounce**).
-
----
-
-### 6a. Boundary Recheck (`nonmonotonic_predicate`)
-
-> Fires when: `effective_category == "nonmonotonic_predicate"` AND two independent sub-call passes disagree on at least one item's classification.
-
-```
-Before finalizing, note: this question depends on an exact count or exact match
-condition, where a single borderline classification can change the final answer.
-The following item(s) were classified inconsistently across two independent
-passes:
-
-{list_of_disagreeing_items_with_both_candidate_labels}
-
-Resolve each disagreement explicitly — state which classification you are
-using and why — before setting answer['ready'] = True. If you're not sure,
-treat the disagreement as genuine ambiguity and note it in your reasoning
-rather than silently picking one side.
-
-IMPORTANT: Re-compute your updated classifications and pair generation
-programmatically in the REPL and assign the result to answer['content']. Do
-NOT attempt to print or output large lists of pairs manually in conversational
-text.
-```
-
----
-
-### 6b. Format Check (`format_completeness`)
-
-> Fires when: `effective_category == "format_completeness"` AND `detect_format_mismatch(query_text, draft_answer)` returns True.
-> The `{expected_format_description}` field is auto-populated by the mismatch detector.
-
-```
-Before finalizing, verify: the question requires the answer in a specific form
-({expected_format_description}). Your current draft answer is:
-
-{current_draft_answer}
-
-Does this match the required form exactly (correct notation, correct level of
-simplification, correct structure)? If not, revise it to match before setting
-answer['ready'] = True. If it already matches, proceed.
-```
-
-**Mismatch detector triggers (post-fix, narrowed):**
-
-| Condition | Trigger | Post-fix change |
-|---|---|---|
-| SMILES | RDKit cannot parse the candidate molecule | Kekule vs. aromatic style no longer triggers (both are valid) |
-| LaTeX in draft | LaTeX is explicitly required in query (`"latex"`, `"tex format"`) | Removed `"answer"` and `"math"` from trigger list |
-| `solution = X` format | Draft has neither the variable prefix nor any dict-like `{...}` content | Added dict-content escape hatch |
-| Scientific notation | `e`/`E` notation or `\times 10^` missing when requested | Unchanged |
-| JSON | Draft is not `{...}` or `[...]` when JSON requested | Unchanged |
-| Verbose | `"provide only"` in query AND draft >40 words | Removed `"output format"` and `"exact notation"` triggers |
-
----
-
-### 6c. Evidence Preference (`evidence_grounded`)
-
-> Fires when: `effective_category == "evidence_grounded"` AND direct REPL inspection output conflicts with a sub-call's claim.
-
-```
-Before finalizing, note a conflict: you previously established the following
-via direct inspection of the provided material:
-
-{root_own_grounded_finding}
-
-A sub-call returned a different, conflicting claim:
-
-{subcall_conflicting_answer}
-
-Unless the sub-call's answer cites a specific location in the provided material
-that you had not already checked yourself, prefer your own directly-verified
-finding. State explicitly which one you are trusting and why before setting
-answer['ready'] = True.
-```
+The previous M2 templates (boundary recheck with externally supplied disagreements, substring format checks, and a keyword-based evidence heuristic) were removed.
 
 ---
 
 ## 7. Conflict Audit
+
+> Historical: this audit describes the removed M1/M2 implementation. Several fixes listed here were tuned on the same benchmark tasks used to report results (e.g. item 2), which matters when interpreting those results.
 
 > Complete audit of all cross-component conflicts discovered and their resolution status.
 

@@ -1,7 +1,7 @@
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rlm.clients import BaseLM, get_client
 from rlm.core.lm_handler import LMHandler
@@ -37,6 +37,9 @@ from rlm.utils.prompts import (
 from rlm.utils.rlm_query_args import stitch_query_and_context
 from rlm.utils.rlm_utils import filter_sensitive_keys
 from rlm.utils.token_utils import count_tokens, get_context_limit
+
+if TYPE_CHECKING:
+    from rlm.guardrails import QueryRouter, TargetedVerifier
 
 
 class RLM:
@@ -81,16 +84,9 @@ class RLM:
         user_prologue: str | None = None,
         paper_mode: bool = False,
         coverage_gate: bool = False,
-        enable_m1_m2: bool = False,
-        enable_m1: bool | None = None,
-        enable_m2: bool | None = None,
-        m1_mode: str = "rules",
-        m1_lm_client: Any | None = None,
-        m1_m2_context_metadata: dict[str, Any] | None = None,
-        m2_boundary_disagreements: list[dict[str, Any]] | str | None = None,
-        m2_expected_format: str | None = None,
-        m2_grounded_finding: str | None = None,
-        m2_subcall_claim: str | None = None,
+        router: "QueryRouter | None" = None,
+        verifier: "TargetedVerifier | None" = None,
+        system_prompt_by_depth: dict[int, str] | None = None,
     ):
         """
         Args:
@@ -131,6 +127,17 @@ class RLM:
             coverage_gate: If True, the first finalization is bounced once when fewer than 95% of
                 the context lines were sent to sub-calls. Off by default: it is an experimental
                 intervention, not part of the baseline RLM loop.
+            router: Optional ``rlm.guardrails.QueryRouter``. Runs once per root completion before
+                the REPL is created. When ``router.apply_depth`` is True its decision sets the
+                recursion depth for that completion (``max_depth`` is then only the value used
+                without a router); when ``router.apply_advisory`` is True a strategy note is added.
+                The decision is returned in ``RLMChatCompletion.routing``.
+            verifier: Optional ``rlm.guardrails.TargetedVerifier``. Checks the first submitted
+                answer once and may send it back with concrete problems; the next submission is
+                accepted. The record (draft, issues, final) is in ``RLMChatCompletion.verification``.
+            system_prompt_by_depth: Optional per-depth system prompts, used when the router picks
+                the depth (e.g. {0: depth0_prompt, 1: depth1_prompt, 2: depth2_prompt}). Falls back
+                to ``custom_system_prompt``.
         """
         # Sampling args plumbed into backend_kwargs / other_backend_kwargs
         # before the clients are constructed, so they reach the chat-completions
@@ -194,16 +201,18 @@ class RLM:
         self.orchestrator = orchestrator
         self.paper_mode = paper_mode
         self.coverage_gate = coverage_gate
-        self.enable_m1 = enable_m1 if enable_m1 is not None else enable_m1_m2
-        self.enable_m2 = enable_m2 if enable_m2 is not None else enable_m1_m2
-        self.enable_m1_m2 = self.enable_m1 or self.enable_m2
-        self.m1_mode = m1_mode
-        self.m1_lm_client = m1_lm_client
-        self.m1_m2_context_metadata = m1_m2_context_metadata
-        self.m2_boundary_disagreements = m2_boundary_disagreements
-        self.m2_expected_format = m2_expected_format
-        self.m2_grounded_finding = m2_grounded_finding
-        self.m2_subcall_claim = m2_subcall_claim
+        self.router = router
+        self.verifier = verifier
+        self.system_prompt_by_depth = dict(system_prompt_by_depth or {})
+        if router is not None and persistent:
+            raise ValueError(
+                "router cannot be combined with persistent=True: the REPL is created once, so a "
+                "per-completion depth cannot be applied."
+            )
+        # Depth and system prompt actually used by the current completion. They
+        # differ from max_depth / system_prompt only when a router sets the depth.
+        self._active_max_depth = max_depth
+        self._active_system_prompt = self.system_prompt
         # Optional user-prologue message inserted between the metadata user
         # message and the iter-0 turn prompt. Mirrors RLMTrainEnv's
         # ``user_prologue`` so canonical inference can match envs that
@@ -254,12 +263,17 @@ class RLM:
             self.verbose.print_metadata(metadata)
 
     @contextmanager
-    def _spawn_completion_context(self, prompt: str | dict[str, Any]):
+    def _spawn_completion_context(
+        self, prompt: str | dict[str, Any], root_prompt: str | None = None
+    ):
         """
         Spawn an LM handler and environment for a single completion call.
 
         When persistent=True, the environment is reused across calls.
         When persistent=False (default), creates fresh environment each call.
+        If a router is configured, it runs after the LM handler starts and before
+        the environment is created, so its depth decides which REPL tools exist.
+        Yields ``(lm_handler, environment, routing_decision_or_None)``.
         """
         # Create client and wrap in handler
         client: BaseLM = get_client(self.backend, self.backend_kwargs)
@@ -285,7 +299,70 @@ class RLM:
                 lm_handler.register_client(other_client.model_name, other_client)
 
         lm_handler.start()
+        try:
+            routing = self._route(prompt, root_prompt, lm_handler)
+            run_depth = self.max_depth
+            if routing is not None and self.router is not None and self.router.apply_depth:
+                run_depth = routing.depth
+            self._active_max_depth = run_depth
+            self._active_system_prompt = self.system_prompt_by_depth.get(
+                run_depth, self.system_prompt
+            )
+            environment = self._make_environment(prompt, lm_handler, run_depth)
+        except BaseException:
+            lm_handler.stop()
+            raise
 
+        try:
+            yield lm_handler, environment, routing
+        finally:
+            lm_handler.stop()
+            if not self.persistent and hasattr(environment, "cleanup"):
+                environment.cleanup()
+
+    def _guardrail_client(self, lm_handler: LMHandler, which: str):
+        """(completion_fn, usage_fn) for router/verifier calls on the chosen client.
+
+        Calls go straight to the client, so their tokens count toward the
+        handler's usage summary like any other call.
+        """
+        client = lm_handler.default_client if which == "root" else lm_handler.get_client(None, 1)
+
+        def completion_fn(messages: list[dict[str, str]]) -> str:
+            return client.completion(messages)
+
+        def usage_fn() -> dict[str, Any]:
+            usage = client.get_last_usage()
+            return {
+                "model": client.model_name,
+                "input_tokens": usage.total_input_tokens,
+                "output_tokens": usage.total_output_tokens,
+                "cost_usd": usage.total_cost or 0.0,
+            }
+
+        return completion_fn, usage_fn
+
+    @staticmethod
+    def _query_text(prompt: str | dict[str, Any], root_prompt: str | None) -> str:
+        """The question shown to the router and verifier (never the context payload)."""
+        if root_prompt:
+            return str(root_prompt)
+        return prompt if isinstance(prompt, str) else ""
+
+    def _route(self, prompt, root_prompt, lm_handler: LMHandler):
+        if self.router is None or self.depth > 0:
+            return None
+        completion_fn, usage_fn = self._guardrail_client(lm_handler, self.router.client)
+        return self.router.route(
+            self._query_text(prompt, root_prompt),
+            context=prompt,
+            completion_fn=completion_fn if self.router.mode == "llm" else None,
+            usage_fn=usage_fn,
+        )
+
+    def _make_environment(
+        self, prompt: str | dict[str, Any], lm_handler: LMHandler, run_depth: int
+    ) -> BaseEnv:
         # Environment: reuse if persistent, otherwise create fresh
         if self.persistent and self._persistent_env is not None:
             environment = self._persistent_env
@@ -303,11 +380,11 @@ class RLM:
             env_kwargs["lm_handler_address"] = (lm_handler.host, lm_handler.port)
             env_kwargs["context_payload"] = prompt
             env_kwargs["depth"] = self.depth + 1  # Environment depth is RLM depth + 1
-            env_kwargs["max_depth"] = self.max_depth
+            env_kwargs["max_depth"] = run_depth
             # For environments that support recursive RLM calls, pass the subcall
             # callback when max_depth > 1. local/ipython invoke it in-process;
             # docker invokes it via its host-side proxy (/rlm_query endpoints).
-            if self.environment_type in ("local", "ipython", "docker") and self.max_depth > 1:
+            if self.environment_type in ("local", "ipython", "docker") and run_depth > 1:
                 env_kwargs["subcall_fn"] = self._subcall
             # Pass custom tools to the environment
             if self.custom_tools is not None:
@@ -322,13 +399,7 @@ class RLM:
 
             if self.persistent:
                 self._persistent_env = environment
-
-        try:
-            yield lm_handler, environment
-        finally:
-            lm_handler.stop()
-            if not self.persistent and hasattr(environment, "cleanup"):
-                environment.cleanup()
+        return environment
 
     def _setup_prompt(
         self,
@@ -341,7 +412,7 @@ class RLM:
         """
         metadata = QueryMetadata(prompt)
         message_history = build_rlm_system_prompt(
-            system_prompt=self.system_prompt,
+            system_prompt=self._active_system_prompt or self.system_prompt,
             query_metadata=metadata,
             custom_tools=self.custom_tools,
             root_prompt=root_prompt,
@@ -386,8 +457,20 @@ class RLM:
         if self.logger:
             self.logger.clear_iterations()
 
-        with self._spawn_completion_context(prompt) as (lm_handler, environment):
+        with self._spawn_completion_context(prompt, root_prompt) as (
+            lm_handler,
+            environment,
+            routing,
+        ):
             message_history = self._setup_prompt(prompt, root_prompt=root_prompt)
+            if routing is not None:
+                if routing.advisory:
+                    message_history.append({"role": "user", "content": routing.advisory})
+                if self.verbose.enabled and self.verbose.console:
+                    self.verbose.console.print(
+                        f"\n[Router] {routing.effective_category} (raw: {routing.category}, "
+                        f"{routing.confidence}, source: {routing.source}) -> depth {self._active_max_depth}\n"
+                    )
 
             bounce_triggered: bool = False
             bounce_turn: int | None = None
@@ -395,27 +478,85 @@ class RLM:
             subcalls_at_bounce: int = 0
             coverage_at_final: float = 0.0
 
-            m2_state = None
-            if self.enable_m1 or self.enable_m2:
-                from rlm.guardrails.m1_classifier import classify_task
-                from rlm.guardrails.m2_intercepts import M2State
-                prompt_str = str(root_prompt) if root_prompt else (prompt if isinstance(prompt, str) else str(prompt))
-                m1_res = classify_task(
-                    query_text=prompt_str,
-                    context_metadata=self.m1_m2_context_metadata,
-                    mode=self.m1_mode,
-                    lm_client=self.m1_lm_client or lm_handler,
-                )
-                if self.enable_m2:
-                    m2_state = M2State(m1_classification=m1_res)
-                if self.enable_m1 and m1_res.is_active_for_m2:
-                    nudge = m1_res.get_strategy_nudge(actual_depth=self.max_depth)
-                    if nudge:
-                        message_history.append({"role": "user", "content": nudge})
-                if self.verbose and getattr(self.verbose, "enabled", False) and self.verbose.console:
-                    self.verbose.console.print(
-                        f"\n[M1 Classifier] Category: {m1_res.category} (conf: {m1_res.confidence}, effective: {m1_res.effective_category})\n"
+            # Root REPL cells (for the verifier) and sub-call counts by type.
+            cells: list[dict[str, Any]] = []
+            call_counts: dict[str, int] = {"llm_query": 0, "rlm_query": 0}
+            verification = None  # VerificationRecord once the verifier has run
+            verifier_calls_at_bounce = 0
+
+            def _record_iteration(iteration: RLMIteration, turn: int) -> None:
+                for block in iteration.code_blocks:
+                    result = block.result
+                    cells.append(
+                        {
+                            "turn": turn,
+                            "code": block.code,
+                            "stdout": result.stdout if result else "",
+                            "stderr": result.stderr if result else "",
+                        }
                     )
+                    for call in (result.rlm_calls if result else []) or []:
+                        key = call.call_type or "llm_query"
+                        call_counts[key] = call_counts.get(key, 0) + 1
+
+            def _finish_records(final_text: str | None, turns_used: int) -> None:
+                if verification is None:
+                    return
+                verification.final_answer = final_text
+                if verification.bounced:
+                    verification.answer_changed = (final_text or "").strip() != (
+                        verification.draft_answer or ""
+                    ).strip()
+                    verification.turns_after_bounce = turns_used - (verification.bounce_turn or 0)
+                    total = call_counts.get("llm_query", 0) + call_counts.get("rlm_query", 0)
+                    verification.subcalls_after_bounce = total - verifier_calls_at_bounce
+
+            def _result(final_text: str | None, turns_used: int, time_end: float, usage):
+                _finish_records(final_text, turns_used)
+                traj_metadata = self.logger.get_trajectory() if self.logger else None
+                if traj_metadata is not None:
+                    traj_metadata["coverage_at_final"] = coverage_at_final
+                    traj_metadata["bounce_triggered"] = bounce_triggered
+                    traj_metadata["bounce_resulted_in_more_processing"] = (
+                        bounce_resulted_in_more_processing
+                    )
+                return RLMChatCompletion(
+                    root_model=self.backend_kwargs.get("model_name", "unknown")
+                    if self.backend_kwargs
+                    else "unknown",
+                    prompt=prompt,
+                    response=final_text,
+                    usage_summary=usage,
+                    execution_time=time_end - time_start,
+                    metadata=traj_metadata,
+                    coverage_at_final=coverage_at_final,
+                    bounce_triggered=bounce_triggered,
+                    bounce_resulted_in_more_processing=bounce_resulted_in_more_processing,
+                    routing=routing.to_dict() if routing is not None else None,
+                    verification=verification.to_dict() if verification is not None else None,
+                    call_counts=dict(call_counts),
+                    iterations=turns_used,
+                    max_depth_used=self._active_max_depth,
+                )
+
+            def _bounce(iteration: RLMIteration, turn: int, message: str) -> None:
+                """Reject the submission, record the turn, and inject ``message``."""
+                nonlocal message_history
+                iteration.final_answer = None
+                if hasattr(environment, "reset_answer_ready"):
+                    environment.reset_answer_ready()
+                if iteration.response and iteration.response.strip():
+                    self._best_partial_answer = iteration.response
+                if self.logger:
+                    self.logger.log(iteration)
+                self.verbose.print_iteration(iteration, turn)
+                new_messages = format_iteration(iteration)
+                message_history.extend(new_messages)
+                nudge_msg = {"role": "user", "content": message}
+                message_history.append(nudge_msg)
+                if self.compaction and hasattr(environment, "append_compaction_entry"):
+                    environment.append_compaction_entry(new_messages)
+                    environment.append_compaction_entry([nudge_msg])
 
             compaction_count = 0
             last_had_no_code = False
@@ -473,6 +614,7 @@ class RLM:
                         lm_handler=lm_handler,
                         environment=environment,
                     )
+                    _record_iteration(iteration, i + 1)
 
                     # Check error/budget/token limits after each iteration
                     self._check_iteration_limits(iteration, i, lm_handler)
@@ -486,61 +628,35 @@ class RLM:
                             final_answer = block.result.final_answer
                             break
                     iteration.final_answer = final_answer
-                    last_had_no_code = (len(iteration.code_blocks) == 0 and final_answer is None)
+                    last_had_no_code = len(iteration.code_blocks) == 0 and final_answer is None
 
-                    # M2 Targeted Intercept Check (Build 2)
-                    if final_answer is not None and self.enable_m2 and m2_state is not None and m2_state.can_intercept():
-                        from rlm.guardrails.m2_intercepts import evaluate_m2_intercept
-                        subcalls = getattr(lm_handler, "subcall_records", None)
-                        # The checks inspect the question, not the context payload.
-                        query_str = (
-                            str(root_prompt)
-                            if root_prompt
-                            else (prompt if isinstance(prompt, str) else str(prompt))
+                    # Targeted verification: the first submission only (one bounce at most).
+                    if final_answer is not None and self.verifier is not None and verification is None:
+                        completion_fn, usage_fn = self._guardrail_client(
+                            lm_handler, self.verifier.client
                         )
-                        m2_res = evaluate_m2_intercept(
-                            state=m2_state,
-                            query_text=query_str,
+                        namespace = getattr(environment, "locals", {}) or {}
+                        result = self.verifier.verify(
+                            query=self._query_text(prompt, root_prompt),
                             draft_answer=final_answer,
-                            turn=i + 1,
-                            disagreeing_items=self.m2_boundary_disagreements,
-                            explicit_expected_format=self.m2_expected_format,
-                            root_grounded_finding=self.m2_grounded_finding,
-                            subcall_conflicting_answer=self.m2_subcall_claim,
-                            environment=environment,
-                            subcall_records=subcalls,
+                            category=routing.effective_category if routing is not None else None,
+                            cells=cells,
+                            namespace_names=[k for k in namespace if not str(k).startswith("_")],
+                            completion_fn=completion_fn,
+                            usage_fn=usage_fn,
                         )
-                        if m2_res.should_bounce and m2_res.injected_message:
-                            final_answer = None
-                            iteration.final_answer = None
-                            if hasattr(environment, "reset_answer_ready"):
-                                environment.reset_answer_ready()
-
-                            if iteration.response and iteration.response.strip():
-                                self._best_partial_answer = iteration.response
-
-                            if self.logger:
-                                self.logger.log(iteration)
-
-                            self.verbose.print_iteration(iteration, i + 1)
-                            if self.verbose and getattr(self.verbose, "enabled", False) and self.verbose.console:
+                        verification = result.record
+                        if result.should_bounce and result.message:
+                            verification.bounced = True
+                            verification.bounce_turn = i + 1
+                            verifier_calls_at_bounce = call_counts.get(
+                                "llm_query", 0
+                            ) + call_counts.get("rlm_query", 0)
+                            if self.verbose.enabled and self.verbose.console:
                                 self.verbose.console.print(
-                                    f"\n[M2 Intercept] {m2_res.check_type} triggered. Injected nudge into history.\n"
+                                    f"\n[Verifier] {verification.stage}: {len(verification.issues)} issue(s); answer sent back once.\n"
                                 )
-
-                            new_messages = format_iteration(iteration)
-                            message_history.extend(new_messages)
-                            if self.compaction and hasattr(environment, "append_compaction_entry"):
-                                environment.append_compaction_entry(new_messages)
-
-                            nudge_msg = {
-                                "role": "user",
-                                "content": m2_res.injected_message,
-                            }
-                            message_history.append(nudge_msg)
-                            if self.compaction and hasattr(environment, "append_compaction_entry"):
-                                environment.append_compaction_entry([nudge_msg])
-
+                            _bounce(iteration, i + 1, result.message)
                             continue
 
                     # Coverage-gated soft finalization check (opt-in, see ``coverage_gate``)
@@ -557,51 +673,21 @@ class RLM:
                         if cov_fraction < 0.95 and not bounce_triggered:
                             bounce_triggered = True
                             bounce_turn = i + 1
-                            subcalls_at_bounce = getattr(lm_handler.get_usage_summary(), "total_calls", 0)
-
-                            # Reset final answer and answer['ready']
-                            final_answer = None
-                            iteration.final_answer = None
-                            if hasattr(environment, "reset_answer_ready"):
-                                environment.reset_answer_ready()
-
-                            if iteration.response and iteration.response.strip():
-                                self._best_partial_answer = iteration.response
-
-                            if self.logger:
-                                self.logger.log(iteration)
-
-                            self.verbose.print_iteration(iteration, i + 1)
-                            if self.verbose and getattr(self.verbose, "enabled", False) and self.verbose.console:
+                            subcalls_at_bounce = getattr(
+                                lm_handler.get_usage_summary(), "total_calls", 0
+                            )
+                            if self.verbose.enabled and self.verbose.console:
                                 self.verbose.console.print(
                                     f"\n[Coverage Gate] Soft bounce triggered (coverage {cov_fraction:.0%}). Injected nudge into history.\n"
                                 )
-
-                            # Format iteration into message history as usual
-                            new_messages = format_iteration(iteration)
-                            message_history.extend(new_messages)
-                            if self.compaction and hasattr(environment, "append_compaction_entry"):
-                                environment.append_compaction_entry(new_messages)
-
-                            # Inject soft nudge user message
-                            nudge_msg = {
-                                "role": "user",
-                                "content": (
-                                    f"Coverage is currently {cov_fraction:.0%}. If you finalize now, your answer may be based on incomplete data. "
-                                    "If you're confident this is fine for this task, set answer['ready'] = True again to confirm. "
-                                    "Otherwise, continue processing the unvisited ranges first."
-                                ),
-                            }
-                            message_history.append(nudge_msg)
-                            if self.compaction and hasattr(environment, "append_compaction_entry"):
-                                environment.append_compaction_entry([nudge_msg])
-
+                            _bounce(
+                                iteration,
+                                i + 1,
+                                f"Coverage is currently {cov_fraction:.0%}. If you finalize now, your answer may be based on incomplete data. "
+                                "If you're confident this is fine for this task, set answer['ready'] = True again to confirm. "
+                                "Otherwise, continue processing the unvisited ranges first.",
+                            )
                             continue
-
-                        # Model is accepted as terminal! Check if more subcalls were dispatched after bounce
-                        if bounce_triggered:
-                            current_subcalls = lm_handler.get_usage_summary().total_calls
-                            bounce_resulted_in_more_processing = (current_subcalls > subcalls_at_bounce)
 
                     # Store as best partial answer (most recent response with content)
                     if iteration.response and iteration.response.strip():
@@ -619,7 +705,9 @@ class RLM:
                         usage = lm_handler.get_usage_summary()
                         if bounce_triggered:
                             current_subcalls = getattr(usage, "total_calls", 0)
-                            bounce_resulted_in_more_processing = (current_subcalls > subcalls_at_bounce)
+                            bounce_resulted_in_more_processing = (
+                                current_subcalls > subcalls_at_bounce
+                            )
                         self.verbose.print_final_answer(final_answer)
                         self.verbose.print_summary(i + 1, time_end - time_start, usage.to_dict())
 
@@ -627,34 +715,7 @@ class RLM:
                         if self.persistent and isinstance(environment, SupportsPersistence):
                             environment.add_history(message_history)
 
-                        if self.enable_m1_m2 and m2_state is not None:
-                            m2_state.record_finalization(final_answer)
-
-                        traj_metadata = (
-                            self.logger.get_trajectory()
-                            if self.logger
-                            else ({} if self.enable_m1_m2 else None)
-                        )
-                        if traj_metadata is not None:
-                            traj_metadata["coverage_at_final"] = coverage_at_final
-                            traj_metadata["bounce_triggered"] = bounce_triggered
-                            traj_metadata["bounce_resulted_in_more_processing"] = bounce_resulted_in_more_processing
-                            if self.enable_m1_m2 and m2_state is not None:
-                                traj_metadata["m1_m2"] = m2_state.get_summary()
-
-                        return RLMChatCompletion(
-                            root_model=self.backend_kwargs.get("model_name", "unknown")
-                            if self.backend_kwargs
-                            else "unknown",
-                            prompt=prompt,
-                            response=final_answer,
-                            usage_summary=usage,
-                            execution_time=time_end - time_start,
-                            metadata=traj_metadata,
-                            coverage_at_final=coverage_at_final,
-                            bounce_triggered=bounce_triggered,
-                            bounce_resulted_in_more_processing=bounce_resulted_in_more_processing,
-                        )
+                        return _result(final_answer, i + 1, time_end, usage)
 
                     # Format the iteration for the next prompt.
                     new_messages = format_iteration(iteration)
@@ -682,44 +743,18 @@ class RLM:
             if self.persistent and isinstance(environment, SupportsPersistence):
                 environment.add_history(message_history)
 
-            cov = (
-                environment.get_coverage_status()
-                if hasattr(environment, "get_coverage_status")
-                else {"fraction": 1.0}
-            )
-            coverage_at_final = cov.get("fraction", 0.0)
+            if self.coverage_gate:
+                cov = (
+                    environment.get_coverage_status()
+                    if hasattr(environment, "get_coverage_status")
+                    else {"fraction": 1.0}
+                )
+                coverage_at_final = cov.get("fraction", 0.0)
             if bounce_triggered:
                 current_subcalls = lm_handler.get_usage_summary().total_calls
-                bounce_resulted_in_more_processing = (current_subcalls > subcalls_at_bounce)
+                bounce_resulted_in_more_processing = current_subcalls > subcalls_at_bounce
 
-            if self.enable_m1_m2 and m2_state is not None:
-                m2_state.record_finalization(final_answer or self._best_partial_answer or "")
-
-            traj_metadata = (
-                self.logger.get_trajectory()
-                if self.logger
-                else ({} if self.enable_m1_m2 else None)
-            )
-            if traj_metadata is not None:
-                traj_metadata["coverage_at_final"] = coverage_at_final
-                traj_metadata["bounce_triggered"] = bounce_triggered
-                traj_metadata["bounce_resulted_in_more_processing"] = bounce_resulted_in_more_processing
-                if self.enable_m1_m2 and m2_state is not None:
-                    traj_metadata["m1_m2"] = m2_state.get_summary()
-
-            return RLMChatCompletion(
-                root_model=self.backend_kwargs.get("model_name", "unknown")
-                if self.backend_kwargs
-                else "unknown",
-                prompt=prompt,
-                response=final_answer,
-                usage_summary=usage,
-                execution_time=time_end - time_start,
-                metadata=traj_metadata,
-                coverage_at_final=coverage_at_final,
-                bounce_triggered=bounce_triggered,
-                bounce_resulted_in_more_processing=bounce_resulted_in_more_processing,
-            )
+            return _result(final_answer, self.max_iterations, time_end, usage)
 
     def _check_timeout(self, iteration: int, time_start: float) -> None:
         """Raise TimeoutExceededError if the timeout has been exceeded."""
@@ -958,6 +993,7 @@ class RLM:
             On error, returns a completion with the error message as the response.
         """
         next_depth = self.depth + 1
+        active_max_depth = self._active_max_depth
         leaf_prompt = stitch_query_and_context(prompt, query)
 
         # Determine which backend/kwargs to use (model override or parent's default)
@@ -969,7 +1005,7 @@ class RLM:
         resolved_model = model or (child_backend_kwargs or {}).get("model_name", "unknown")
 
         # If we'd hit/exceed the cap, do a normal LM completion (no REPL)
-        if next_depth >= self.max_depth:
+        if next_depth >= active_max_depth:
             # Use other_backend if available, otherwise use main backend
             if self.other_backends and self.other_backend_kwargs:
                 client = get_client(self.other_backends[0], self.other_backend_kwargs[0])
@@ -1050,13 +1086,13 @@ class RLM:
             environment=self.environment_type,
             environment_kwargs=self.environment_kwargs,
             depth=next_depth,
-            max_depth=self.max_depth,
+            max_depth=active_max_depth,
             max_iterations=self.max_iterations,
             max_budget=remaining_budget,
             max_timeout=remaining_timeout,
             max_tokens=self.max_tokens,
             max_errors=self.max_errors,
-            custom_system_prompt=self.system_prompt,
+            custom_system_prompt=self._active_system_prompt or self.system_prompt,
             other_backends=self.other_backends,
             other_backend_kwargs=self.other_backend_kwargs,
             # Give child its own logger so its trajectory is captured in metadata

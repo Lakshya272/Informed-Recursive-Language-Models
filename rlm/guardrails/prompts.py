@@ -1,100 +1,115 @@
-"""Prompt templates for M1 (Task-Structure Classifier) and M2 (Targeted Intercept Checks).
-
-These are literal prompt templates defined in the M1/M2 specification (m1_m2.md).
-Do not paraphrase or alter these templates.
-"""
+"""Prompts for query-structure routing and targeted verification."""
 
 # -------------------------------------------------------------------------
-# M1 Classifier Prompts
+# Router
 # -------------------------------------------------------------------------
 
-M1_SYSTEM_PROMPT = """You are a task-structure classifier for a long-context question-answering system. 
-You will see only the QUESTION being asked, plus lightweight metadata about the 
-context it will be answered from. You do NOT see the context itself — classify 
-based on what kind of answer-checking the question demands, not on the content 
-being searched.
+ROUTER_SYSTEM_PROMPT = """You are the router of a long-context question-answering system. You see only the QUESTION and a few facts about the size and type of the context it will be answered from. You never see the context itself.
 
-Classify the question into exactly one of these four categories:
+Classify the question by how its final answer can go wrong. Pick exactly one category:
 
-1. "nonmonotonic_predicate" — the question requires an EXACT count, an exact 
-   enumeration, or a pairwise/combinatorial matching condition where a single 
-   item's classification can flip the final answer (e.g. "how many X are there", 
-   "list all pairs where both satisfy exactly one of...", "what is the total 
-   number of..."). The defining test: if one borderline item were classified 
-   differently, would the final answer change? If yes, this category applies.
+"nonmonotonic_predicate": the answer is an exact count, an exact enumeration, a ranking by counts, or a list of items or pairs that satisfy exact conditions ("how many", "list all pairs where both ...", "exactly one", "at least two", "which label is most common"). Test: if a single borderline item were classified differently, could the final answer change?
 
-2. "format_completeness" — the question requires a specific output format, 
-   exact notation, or a fully worked derivation where the FORM of the answer 
-   (not just its substance) is checked (e.g. "express as a fraction", "give the 
-   answer in the form X = ...", "provide the final SMILES string", proof-style 
-   or multi-step derivation questions where the last step must match a specific 
-   representation).
+"format_completeness": the answer must take a specific form, and the form is checked: exact notation, a required structure or prefix ("give the answer in the form solution = ..."), JSON, SMILES, a simplified fraction, or a fully worked final value of a multi-step derivation.
 
-3. "evidence_grounded" — the question asks whether something is TRUE of a 
-   specific, checkable, external artifact (a codebase, a document set, a specific 
-   dataset) and could plausibly be answered incorrectly by a model using general 
-   background knowledge INSTEAD OF checking the artifact (e.g. "does this repo 
-   support X", "what does this codebase actually implement", "according to the 
-   provided documents, is X true").
+"evidence_grounded": the question asks what a specific provided artifact (a code repository, a document set, a dataset) actually contains or supports, and a model could answer it from general background knowledge instead of checking the artifact ("does this repository support X", "which function implements Y", "according to the documents ...").
 
-4. "none" — the question doesn't clearly match any of the above (open-ended 
-   synthesis, opinion, simple lookup with no exactness/format/grounding risk).
+"none": none of the above apply, for example open-ended summaries or simple lookups with no exactness, format, or grounding risk.
 
-If a question could plausibly fit two categories, pick the one that determines 
-whether the FINAL answer is right or wrong, not a secondary property of the 
-question.
+If two categories fit, pick the one that decides whether the final answer is right or wrong.
 
-Respond with ONLY valid JSON, no other text:
-{"category": "<one of the four labels above>", "confidence": "<low|medium|high>", "reasoning": "<one sentence>"}"""
+Reply with only a JSON object:
+{"category": "<nonmonotonic_predicate|format_completeness|evidence_grounded|none>", "confidence": "<low|medium|high>", "rationale": "<one sentence>"}"""
 
+ROUTER_USER_TEMPLATE = """QUESTION:
+{query}
 
-M1_USER_PROMPT_TEMPLATE = """QUESTION: {query_text}
+CONTEXT FACTS:
+- type: {context_type}
+- total length: {total_chars} characters
+- items (list/dict entries or lines): {num_items}{preview_block}"""
 
-CONTEXT METADATA:
-- Total length: {context_total_length} characters
-- Number of chunks/entries: {num_chunks}
-- Context type: {context_type}"""
+ROUTER_REPAIR_MESSAGE = (
+    "Your previous reply was not a valid JSON object with the required keys and values. "
+    'Reply with only: {"category": "...", "confidence": "...", "rationale": "..."}'
+)
 
+# Advisories are strategy hints shown to the root model after routing. They are
+# task-agnostic on purpose: no benchmark names, label sets, or dataset-specific tips.
+ADVISORY_NONMONOTONIC = (
+    "[Routing note] This question needs an exact count, enumeration, or set of items/pairs that meet "
+    "exact conditions, so one misclassified item can change the answer. Recommended approach: label "
+    "every relevant record{labeling_hint}, keep the per-record labels in a Python variable, apply the "
+    "question's conditions in code (exactly / at least / before / after), and compute counts or pairs "
+    "in Python instead of writing them out by hand.{recursion_hint}"
+)
+ADVISORY_FORMAT = (
+    "[Routing note] This question requires the answer in a specific form. Recommended approach: compute "
+    "the value in the REPL, then format it exactly as the question specifies (notation, structure, any "
+    'required prefix). Set answer["content"] to the final formatted value, not to code or an '
+    "unevaluated template."
+)
+ADVISORY_EVIDENCE = (
+    "[Routing note] This question is about what the provided material actually contains. Recommended "
+    "approach: search the context in the REPL (string or regex search), print the passages you rely on, "
+    "and base the answer on them. If a sub-call's claim conflicts with text you printed, trust the "
+    "printed text."
+)
 
 # -------------------------------------------------------------------------
-# M2 Intercept Prompts
+# Verifier
 # -------------------------------------------------------------------------
 
-M2_BOUNDARY_RECHECK_TEMPLATE = """Before finalizing, note: this question depends on an exact count or exact match 
-condition, where a single borderline classification can change the final answer. 
-The following item(s) were classified inconsistently across two independent 
-passes:
+VERIFIER_SYSTEM_PROMPT = """You are a verifier for a system that answers questions by writing and running Python code over a long context. You get the QUESTION, the DRAFT ANSWER, and the most recent REPL cells with their output. Decide whether the draft should be sent back for one revision.
 
-{list_of_disagreeing_items_with_both_candidate_labels}
+Rules:
+- Report a problem only when the question, the draft, or the printed output shows it. Do not re-solve the task and do not guess.
+- Each problem must be specific and checkable in the REPL (name the variable, record, condition, or format detail).
+- Do not report style, wording, or verbosity.
+- If you are not sure there is a problem, accept.
 
-Resolve each disagreement explicitly — state which classification you are 
-using and why — before setting answer['ready'] = True. If you're not sure, 
-treat the disagreement as genuine ambiguity and note it in your reasoning rather 
-than silently picking one side.
+Reply with only a JSON object:
+{"verdict": "accept" | "revise", "issues": ["<problem 1>", "..."]}
+Use an empty list when the verdict is "accept"."""
 
-IMPORTANT: Re-compute your updated classifications and pair generation programmatically in the REPL and assign the result to answer['content']. Do NOT attempt to print or output large lists of pairs manually in conversational text."""
+VERIFIER_CHECKLISTS = {
+    "nonmonotonic_predicate": (
+        "This question needs an exact count, enumeration, or set of items/pairs meeting exact conditions. "
+        "Check: (1) the final answer is the output of code, not hand-written; (2) the code applies every "
+        "condition in the question exactly (e.g. 'exactly one' is not 'at least one'; date bounds; 'both "
+        "users' vs 'one user'); (3) all records were processed, with no chunk skipped, truncated, or "
+        "failed (look for errors or empty sub-call results); (4) the answer has the requested format."
+    ),
+    "format_completeness": (
+        "This question requires a specific answer form. Check: (1) the draft matches the requested "
+        "notation, structure, and any required prefix; (2) it is a final value, not code, a placeholder, "
+        "or an unevaluated template; (3) it is complete (every requested part is present)."
+    ),
+    "evidence_grounded": (
+        "This question is about what the provided material contains. Check: (1) the draft's claims are "
+        "supported by text printed in the REPL output; (2) no claim contradicts printed evidence (e.g. a "
+        "search that found nothing); (3) for multiple choice, the chosen option is the one the printed "
+        "evidence supports."
+    ),
+    "none": (
+        "Check: (1) the draft answers the question that was asked; (2) it does not contradict the printed "
+        "REPL output; (3) it is a final answer, not code or an error message."
+    ),
+}
 
+VERIFIER_USER_TEMPLATE = """QUESTION:
+{query}
 
-M2_FORMAT_CHECK_TEMPLATE = """Before finalizing, verify: the question requires the answer in a specific form 
-({expected_format_description}). Your current draft answer is:
+DRAFT ANSWER:
+{draft}
 
-{current_draft_answer}
+WHAT TO CHECK:
+{checklist}
 
-Does this match the required form exactly (correct notation, correct level of 
-simplification, correct structure)? If not, revise it to match before setting 
-answer['ready'] = True. If it already matches, proceed."""
+RECENT REPL CELLS (oldest first):
+{trace}"""
 
+VERIFIER_BOUNCE_TEMPLATE = """Before this answer is accepted, a one-time verification pass flagged possible problems:
+{issues}
 
-M2_EVIDENCE_PREFERENCE_TEMPLATE = """Before finalizing, note a conflict: you previously established the following 
-via direct inspection of the provided material:
-
-{root_own_grounded_finding}
-
-A sub-call returned a different, conflicting claim:
-
-{subcall_conflicting_answer}
-
-Unless the sub-call's answer cites a specific location in the provided material 
-that you had not already checked yourself, prefer your own directly-verified 
-finding. State explicitly which one you are trusting and why before setting 
-answer['ready'] = True."""
+Check each point in the REPL. Fix the answer if a point is correct; keep your answer if a point is wrong. Then submit again by setting answer["content"] and answer["ready"] = True. There is no further verification after this."""

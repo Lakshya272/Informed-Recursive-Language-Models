@@ -55,31 +55,38 @@ Obtain the [LongBench-v2 dataset](https://huggingface.co/datasets/zai-org/LongBe
 
 The package includes the MIT-licensed LongCoT verification source in `third_party/longcot`, but not its data. Obtain the five `easy.json` files from the [upstream LongCoT repository](https://github.com/LongHorizonReasoning/longcot) and place them at `third_party/longcot/src/data/{logic,math,cs,chemistry,chess}/easy.json`. Alternatively, set `LONGCOT_ROOT` to a complete compatible upstream checkout. The bundled upstream code is pinned in `third_party/longcot/UPSTREAM.md`; its equivalence to the historical experiment's external checkout has not been established.
 
-## Benchmark runners
+## Informed recursion: router and verifier
 
-Inspect runner arguments before launching a paid evaluation:
+`rlm/guardrails/` holds the paper's two mechanisms. Both are optional objects passed to `RLM`:
 
-```bash
-python -m research.eval.run_phase_b_oolong_pairs --help
-python -m research.eval.run_phase_b_oolong_131k --help
-python -m research.eval.run_phase_b_codeqa --help
-python -m research.eval.run_phase_b_longcot --help
+```python
+from rlm import RLM
+from rlm.guardrails import QueryRouter, TargetedVerifier
+from rlm.utils.prompts import PAPER_RLM_DEPTH0_PROMPT, PAPER_RLM_DEPTH1_PROMPT, PAPER_RLM_DEPTH2_PROMPT
+
+rlm = RLM(
+    backend="openai",
+    backend_kwargs={"model_name": "gpt-5-mini"},
+    paper_mode=True,
+    orchestrator=False,
+    router=QueryRouter(mode="llm"),      # one LLM call: category -> depth (+ advisory)
+    verifier=TargetedVerifier(),         # checks the first answer once, may send it back
+    system_prompt_by_depth={0: PAPER_RLM_DEPTH0_PROMPT, 1: PAPER_RLM_DEPTH1_PROMPT, 2: PAPER_RLM_DEPTH2_PROMPT},
+)
+result = rlm.completion(context, root_prompt=question)
+result.routing        # category, confidence, depth, source ("llm" / "rules" / "fallback"), usage
+result.verification   # verdict, stage, issues, draft_answer, final_answer, answer_changed
+result.call_counts    # {"llm_query": n, "rlm_query": m} issued by the root REPL
 ```
 
-For example, after preparing OOLONG-Pairs data and authenticating, a Vertex run can be configured with:
+- **Router.** It sees only the question and the context's size and type, never benchmark names. A fixed, configurable policy maps the category to a depth (`DEFAULT_DEPTH_POLICY`: exact-count/pairwise questions get depth 2, everything else depth 1). `QueryRouter(mode="rules")` is a regex baseline. `apply_depth=False` / `apply_advisory=False` switch off either effect, so conditions can differ by exactly one factor.
+- **Verifier.** It checks only the first submission: sanity checks, then deterministic JSON/SMILES checks, then a category-specific LLM checklist over the recent REPL cells. Any problem found sends the answer back once with the issues listed; the next answer is accepted. A verifier failure never causes a bounce. The record keeps both the draft and the final answer, so both can be scored. That measures what verification changed within one run, without comparing against a separate baseline run.
+- Router and verifier calls go to the sub-call model by default (`client="sub"`) and count toward the completion's usage.
 
-```bash
-python -m research.eval.run_phase_b_oolong_pairs --backend vertex --project-id YOUR_GCP_PROJECT_ID --model-name gemini-3.8-flash --task-indices 1,2 --output-dir results/example_pairs
-```
-
-Use a fresh output directory for each condition. The Pairs runner accepts `--depth`, `--disable-m1`, `--disable-m2`, and `--disable-m1-m2`; inspect the other runners' help for their respective arguments. The original scripts configure medium root reasoning and low subcall reasoning where supported by the selected provider.
+The Phase-B, pilot, and scaling-sweep runners that produced the paper's numbers were moved to `research/legacy/`. They no longer run. `research/legacy/README.md` lists their defects (rule-based router keyed on benchmark names, an M2 boundary check that never fired, hardcoded pilot "disagreements", cross-run baselines, and outcome-dependent re-runs).
 
 ### Interpretation and known limitations
 
-- The existing Pairs Phase-B runner expects a separately saved baseline at a legacy path. If absent, its baseline and paired-delta fields default to zero; those fields should not be interpreted as a measured comparison. The treatment score is computed from the task's predicted and gold pairs.
-- The historical M2 implementation provides a one-shot intercept; enabling M2 does not establish that any particular intermediate classification was verified or changed. Inspect the implementation and trajectories before making intervention-level claims.
-- The `m2_changed_answer` field in the paired comparison is a comparison between separate baseline and treatment answers; it is not by itself evidence of a verifier correction.
-- The OOLONG 131K Phase-B runner uses an OpenAI-oriented prompt suffix even if a different backend is selected. Check provider-specific prompt compatibility before using it with Vertex.
 - Local REPL execution and prompt restrictions do not provide operating-system network isolation. Use an appropriately isolated environment if required by your evaluation.
 - Experiment outputs are intentionally absent, and this package alone cannot reproduce historical result tables without the corresponding datasets, provider access, and execution artifacts.
 

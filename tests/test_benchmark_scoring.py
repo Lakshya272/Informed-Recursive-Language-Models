@@ -130,7 +130,7 @@ def test_membership_scoring_matches_brute_force_for_every_task(tmp_path):
 
 
 def test_scaling_sweep_scorer_uses_official_predicates(tmp_path):
-    from research.eval.run_scaling_sweep import score_pairs_fast
+    from research.legacy.run_scaling_sweep import score_pairs_fast
 
     path, labeled = _synthetic_pairs_file(tmp_path, n_users=60, seed=11)
     tasks = {t.task_id: t for t in load_pairs_tasks(path)}

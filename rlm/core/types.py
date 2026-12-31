@@ -156,6 +156,12 @@ class RLMChatCompletion:
     coverage_at_final: float | None = None
     bounce_triggered: bool = False
     bounce_resulted_in_more_processing: bool = False
+    # Informed-recursion records (root completions only).
+    routing: dict | None = None  # RoutingDecision.to_dict()
+    verification: dict | None = None  # VerificationRecord.to_dict()
+    call_counts: dict | None = None  # {"llm_query": n, "rlm_query": m} issued by the root REPL
+    iterations: int | None = None  # root turns used
+    max_depth_used: int | None = None  # recursion depth actually applied
 
     def to_dict(self):
         out = {
@@ -177,6 +183,10 @@ class RLMChatCompletion:
             out["bounce_triggered"] = self.bounce_triggered
         if self.bounce_resulted_in_more_processing:
             out["bounce_resulted_in_more_processing"] = self.bounce_resulted_in_more_processing
+        for key in ("routing", "verification", "call_counts", "iterations", "max_depth_used"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
         return out
 
     @classmethod
@@ -193,6 +203,11 @@ class RLMChatCompletion:
             coverage_at_final=data.get("coverage_at_final"),
             bounce_triggered=data.get("bounce_triggered", False),
             bounce_resulted_in_more_processing=data.get("bounce_resulted_in_more_processing", False),
+            routing=data.get("routing"),
+            verification=data.get("verification"),
+            call_counts=data.get("call_counts"),
+            iterations=data.get("iterations"),
+            max_depth_used=data.get("max_depth_used"),
         )
 
 
