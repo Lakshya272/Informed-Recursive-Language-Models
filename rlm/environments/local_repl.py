@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from typing import Any
 
@@ -32,6 +33,30 @@ from rlm.utils.coverage import (
     extract_atomic_units,
     match_prompt_against_units,
 )
+
+# Default wall-clock limit (seconds) for a single ``execute_code`` call.
+DEFAULT_EXECUTION_TIMEOUT = 90.0
+# How long to wait for a timed-out cell to unwind after interrupting it.
+_TIMEOUT_GRACE_SECONDS = 2.0
+
+
+def _interrupt_thread(thread_id: int, exc_type: type[BaseException]) -> bool:
+    """Ask a running thread to raise ``exc_type`` at its next bytecode boundary.
+
+    Python cannot kill threads. This uses ``PyThreadState_SetAsyncExc`` so pure
+    Python loops stop promptly; a thread blocked inside a C call (sleep, socket
+    read) stops once that call returns. Returns True if the request was queued.
+    """
+    import ctypes
+
+    result = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id), ctypes.py_object(exc_type)
+    )
+    if result > 1:
+        # More than one thread state matched: undo, as the CPython docs require.
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
+        return False
+    return result == 1
 
 
 
@@ -230,6 +255,7 @@ class LocalREPL(NonIsolatedEnv):
         max_concurrent_subcalls: int = 4,
         paper_mode: bool = False,
         max_depth: int = 1,
+        execution_timeout: float | None = DEFAULT_EXECUTION_TIMEOUT,
         **kwargs,
     ):
         super().__init__(
@@ -237,6 +263,10 @@ class LocalREPL(NonIsolatedEnv):
             depth=depth,
             max_concurrent_subcalls=max_concurrent_subcalls,
             **kwargs,
+        )
+        # Wall-clock limit for one execute_code call. None or <= 0 disables it.
+        self.execution_timeout = (
+            execution_timeout if execution_timeout and execution_timeout > 0 else None
         )
 
         self.lm_handler_address = lm_handler_address
@@ -349,15 +379,20 @@ class LocalREPL(NonIsolatedEnv):
             self.globals["llm_query"] = self._llm_query
             if not self.paper_mode:
                 self.globals["llm_query_batched"] = self._llm_query_batched
-        # Appendix C (1a) exposes no recursive tool. In paper depth>1 mode,
-        # RLM passes a callback and the 1c prompt explicitly exposes rlm_query.
-        if (not self.paper_mode or self.subcall_fn is not None) and self.max_depth > 1:
+        # Appendix C (1a) exposes no recursive tool, so paper mode only exposes
+        # rlm_query when the RLM passed a recursion callback (max_depth > 1).
+        # Outside paper mode rlm_query is always present and falls back to
+        # llm_query when recursion is unavailable.
+        if self._rlm_query_enabled():
             self.globals["rlm_query"] = self._rlm_query
             if not self.paper_mode:
                 self.globals["rlm_query_batched"] = self._rlm_query_batched
 
-        # Prime Intellect / LongCoT Appendix C.3 compatibility alias
-        self.globals["llm_batch"] = self._llm_query_batched
+        # Prime Intellect / LongCoT Appendix C.3 compatibility alias. Only exposed
+        # when sub-calls are allowed, so the depth-0 (REPL-only) condition stays
+        # free of LM calls.
+        if "llm_query" in self.globals:
+            self.globals["llm_batch"] = self._llm_query_batched
 
         # The model marks completion via ``answer["ready"] = True``; the
         # custom dict captures the content as soon as that happens so we
@@ -377,6 +412,10 @@ class LocalREPL(NonIsolatedEnv):
             else:
                 # For non-callable values (constants, data), add to locals
                 self.locals[name] = value
+
+    def _rlm_query_enabled(self) -> bool:
+        """Whether ``rlm_query`` is exposed in the REPL namespace."""
+        return self.subcall_fn is not None or not self.paper_mode
 
     def _record_processed(self, start_idx: int, end_idx: int) -> None:
         """The model calls this after it has sent a chunk of lines to a sub-call.
@@ -786,10 +825,10 @@ class LocalREPL(NonIsolatedEnv):
                 if not self.paper_mode:
                     self.globals["llm_query_batched"] = self._llm_query_batched
             elif name == "rlm_query":
-                if (not self.paper_mode or self.subcall_fn is not None) and self.max_depth > 1:
+                if self._rlm_query_enabled():
                     self.globals["rlm_query"] = self._rlm_query
             elif name == "rlm_query_batched":
-                if not self.paper_mode and self.max_depth > 1:
+                if self._rlm_query_enabled() and not self.paper_mode:
                     self.globals["rlm_query_batched"] = self._rlm_query_batched
             elif name == "SHOW_VARS":
                 if not self.paper_mode:
@@ -819,54 +858,110 @@ class LocalREPL(NonIsolatedEnv):
                 self.globals["coverage_status"] = self._coverage_status
 
 
+    def _answer_file_mtime(self) -> tuple[int, int] | None:
+        """(mtime_ns, size) of answer.txt, or None if it does not exist."""
+        ans_file = os.path.join(self.temp_dir, "answer.txt")
+        try:
+            st = os.stat(ans_file)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _run_with_timeout(self, fn: Callable[[], None], stderr_buf: io.StringIO) -> None:
+        """Run ``fn`` in a worker thread and give control back after the timeout.
+
+        Exceptions raised by ``fn`` propagate to the caller. On timeout the worker
+        is interrupted (see ``_interrupt_thread``) and a TimeoutError line is
+        appended to stderr; the cell's partial side effects are kept.
+        """
+        if self.execution_timeout is None:
+            fn()
+            return
+
+        thread_ids: list[int] = []
+
+        def _target() -> None:
+            thread_ids.append(threading.get_ident())
+            fn()
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(_target)
+        try:
+            future.result(timeout=self.execution_timeout)
+        except FutureTimeoutError:
+            if thread_ids:
+                _interrupt_thread(thread_ids[0], TimeoutError)
+            try:
+                future.result(timeout=_TIMEOUT_GRACE_SECONDS)
+            except BaseException:
+                # Either our interrupt surfaced as TimeoutError, or the cell is
+                # still blocked in a C call; in both cases we stop waiting.
+                pass
+            stderr_buf.write(
+                f"\nTimeoutError: Code execution timed out after {self.execution_timeout:.1f} seconds."
+            )
+        finally:
+            # Never block on a runaway cell; the executor thread exits on its own.
+            pool.shutdown(wait=False)
+
     def execute_code(self, code: str) -> REPLResult:
         """Execute code in the persistent namespace and return result."""
         start_time = time.perf_counter()
 
         # Clear pending LLM calls from previous execution
         self._pending_llm_calls = []
+        answer_file_mtime_before = self._answer_file_mtime()
 
         with self._capture_output() as (stdout_buf, stderr_buf), self._temp_cwd():
+            combined = {**self.globals, **self.locals}
+            safe_open = self._create_safe_open()
+            if isinstance(combined.get("__builtins__"), dict):
+                combined["__builtins__"]["open"] = safe_open
+                combined["__builtins__"]["__import__"] = _safe_import
+
+            def _run_exec():
+                exec(code, combined, combined)
+
             try:
-                combined = {**self.globals, **self.locals}
-                safe_open = self._create_safe_open()
-                if isinstance(combined.get("__builtins__"), dict):
-                    combined["__builtins__"]["open"] = safe_open
-                    combined["__builtins__"]["__import__"] = _safe_import
-                def _run_exec():
-                    exec(code, combined, combined)
-
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(_run_exec)
-                    try:
-                        future.result(timeout=90.0)
-                    except TimeoutError:
-                        stderr_buf.write("\nTimeoutError: Code execution timed out after 90.0 seconds.")
-
-                # Update locals with new variables
-                for key, value in combined.items():
+                self._run_with_timeout(_run_exec, stderr_buf)
+            except KeyboardInterrupt:
+                raise
+            except BaseException as e:  # includes SystemExit raised by model code
+                stderr_buf.write(f"\n{type(e).__name__}: {e}")
+            finally:
+                # Keep variables created before an error or timeout, then restore
+                # the scaffold so model overwrites (context = ..., llm_query = ...)
+                # don't persist.
+                for key, value in list(combined.items()):
                     if key not in self.globals and not key.startswith("_"):
                         self.locals[key] = value
-
-                # Restore scaffold so model overwrites (context = ..., llm_query = ...) don't persist
                 self._restore_scaffold()
-
-                stdout = stdout_buf.getvalue()
-                stderr = stderr_buf.getvalue()
-            except Exception as e:
-                stdout = stdout_buf.getvalue()
-                stderr = stderr_buf.getvalue() + f"\n{type(e).__name__}: {e}"
+            stdout = stdout_buf.getvalue()
+            stderr = stderr_buf.getvalue()
 
         self.executed_commands.append(code)
         self.executed_outputs.append(stdout)
 
-        final_answer = self._last_final_answer
+        # The end-of-cell state of ``answer`` is authoritative. This handles
+        # ``answer.update(...)`` (which bypasses __setitem__) and setting
+        # ``content`` after ``ready`` within the same cell.
+        # The submission is consumed (``ready`` reset to False) so a persistent
+        # environment does not re-submit a stale answer in the next completion.
+        final_answer = None
+        answer_obj = self.locals.get("answer")
+        if isinstance(answer_obj, dict) and answer_obj.get("ready"):
+            final_answer = str(answer_obj.get("content", ""))
+            dict.__setitem__(answer_obj, "ready", False)
         self._last_final_answer = None
-        if not final_answer:
-            ans_file = os.path.join(self.temp_dir, "answer.txt")
-            if os.path.exists(ans_file):
+
+        # LongCoT / Prime compatibility: an answer.txt written *during this cell*
+        # also counts as a submission. A file left over from an earlier cell does not.
+        if final_answer is None:
+            mtime_after = self._answer_file_mtime()
+            if mtime_after is not None and mtime_after != answer_file_mtime_before:
+                ans_file = os.path.join(self.temp_dir, "answer.txt")
                 try:
-                    with builtins.open(ans_file, "r", encoding="utf-8") as f:
+                    with builtins.open(ans_file, encoding="utf-8") as f:
                         txt = f.read().strip()
                     if txt:
                         final_answer = txt

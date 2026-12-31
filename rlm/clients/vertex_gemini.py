@@ -218,12 +218,19 @@ class VertexGeminiClient(BaseLM):
             if hasattr(self, "_cached_gcloud_token") and self._cached_gcloud_token and (now - getattr(self, "_gcloud_token_time", 0)) < 2400:
                 return self._cached_gcloud_token
             try:
+                import shutil
                 import subprocess
+
+                gcloud = shutil.which("gcloud")
+                if gcloud is None:
+                    raise FileNotFoundError("gcloud not on PATH")
+                # No shell: with shell=True and an argument list, POSIX shells run
+                # only "gcloud" and drop the subcommand.
                 res = subprocess.run(
-                    ["gcloud", "auth", "print-access-token"],
+                    [gcloud, "auth", "print-access-token"],
                     capture_output=True,
                     text=True,
-                    shell=True,
+                    timeout=30,
                 )
                 tok = res.stdout.strip()
                 if tok and tok.startswith("ya29."):
