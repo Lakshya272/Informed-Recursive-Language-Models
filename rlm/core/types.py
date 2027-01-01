@@ -74,9 +74,36 @@ class ModelUsageSummary:
         )
 
 
+def add_model_usage(a: ModelUsageSummary, b: ModelUsageSummary) -> ModelUsageSummary:
+    """Sum two usage records for the same model (cost stays None only if both are None)."""
+    if a.total_cost is None and b.total_cost is None:
+        cost = None
+    else:
+        cost = (a.total_cost or 0.0) + (b.total_cost or 0.0)
+    return ModelUsageSummary(
+        total_calls=(a.total_calls or 0) + (b.total_calls or 0),
+        total_input_tokens=(a.total_input_tokens or 0) + (b.total_input_tokens or 0),
+        total_output_tokens=(a.total_output_tokens or 0) + (b.total_output_tokens or 0),
+        total_cost=cost,
+        total_thought_tokens=(a.total_thought_tokens or 0) + (b.total_thought_tokens or 0),
+        thoughts_source=a.thoughts_source or b.thoughts_source,
+    )
+
+
 @dataclass
 class UsageSummary:
     model_usage_summaries: dict[str, ModelUsageSummary]
+
+    @classmethod
+    def merge(cls, *summaries: "UsageSummary | None") -> "UsageSummary":
+        """Sum several summaries; models that appear in more than one are added, not replaced."""
+        merged: dict[str, ModelUsageSummary] = {}
+        for summary in summaries:
+            if summary is None:
+                continue
+            for model, usage in summary.model_usage_summaries.items():
+                merged[model] = add_model_usage(merged[model], usage) if model in merged else usage
+        return cls(model_usage_summaries=merged)
 
     @property
     def total_calls(self) -> int:

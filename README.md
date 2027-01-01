@@ -85,6 +85,62 @@ result.call_counts    # {"llm_query": n, "rlm_query": m} issued by the root REPL
 
 The Phase-B, pilot, and scaling-sweep runners that produced the paper's numbers were moved to `research/legacy/`. They no longer run. `research/legacy/README.md` lists their defects (rule-based router keyed on benchmark names, an M2 boundary check that never fired, hardcoded pilot "disagreements", cross-run baselines, and outcome-dependent re-runs).
 
+## Running ablations
+
+`research/eval/run_ablation.py` runs one benchmark under one condition. Every condition uses the same prompt family (paper Appendix C prompts by default), the same output suffix, the same iteration budget, and the same scorer. Check the plumbing offline first; no API calls are made:
+
+```bash
+python -m research.eval.run_ablation --benchmark synthetic --condition full --dry-run
+```
+
+A real run:
+
+```bash
+python -m research.eval.run_ablation --benchmark oolong_pairs --condition rlm_d1 \
+  --backend openai --model-name gpt-5-mini --root-reasoning medium --sub-reasoning low \
+  --price-input 0.25 --price-output 2.0 --output-dir results/ablation
+# Vertex: --backend vertex --project-id $VERTEX_PROJECT_ID --model-name gemini-... --root-reasoning medium
+```
+
+Benchmarks: `oolong` (`--context-len`, `--num-examples`), `oolong_pairs` (`--pairs-data`), `codeqa` (`--codeqa-data`), `longcot` (`--longcot-per-domain`), `synthetic` (offline only).
+
+| condition | depth | router | advisory | verifier | compare with |
+|---|---|---|---|---|---|
+| `base_llm` | no REPL | – | – | – | `rlm_d1` |
+| `rlm_d0` / `rlm_d1` / `rlm_d2` | 0 / 1 / 2 | – | – | – | each other |
+| `router` | routed | LLM | yes | – | `rlm_d1`, `rlm_d2` |
+| `router_depth_only` | routed | LLM | no | – | `router` (isolates the advisory) |
+| `router_rules` | routed | regex | yes | – | `router` (LLM vs rules) |
+| `verify_d1` / `verify_d2` | 1 / 2 | LLM, classify only | no | targeted | `rlm_d1` / `rlm_d2` |
+| `verify_untargeted_d1` | 1 | – | no | every task | `verify_d1` (does targeting matter) |
+| `full` / `full_rules` | routed | LLM / regex | yes | targeted | `router` / `full` |
+| `router_eval` | – | LLM | – | – | routing only, no RLM run |
+
+`--condition custom --depth {0,1,2,routed} --router {none,llm,rules} --[no-]advisory --verifier {none,targeted,all}` builds any other combination. Use `--repeat k` for repeated runs; each repeat gets its own directory and the analysis averages repeats per task.
+
+Outputs go to `<output-dir>/<benchmark>/<model>/<condition>/rep<k>/`:
+- `config.json`: full configuration, prompt hashes, git commit.
+- `results.jsonl`: one record per task: answer, score, `draft_answer`/`draft_score` (when the verifier sent the answer back), routing, verification, `depth_used`, `call_counts`, provider-reported usage, latency, attempts.
+- `trajectories/`: per-task RLM logs.
+
+The runner enforces these rules:
+- Resuming skips finished tasks whatever their score.
+- Only exceptions are retried (`--max-attempts`), and attempts are recorded. Time and token limits are recorded as `timeout` / `token_limit` and score 0.
+- A directory never mixes configurations: a changed setting is refused.
+- `--workers N` runs tasks in separate processes. A REPL captures `sys.stdout`, so threads would mix outputs.
+
+Analyze everything under a results root:
+
+```bash
+python -m research.eval.analyze_ablation results/ablation --reference rlm_d1 \
+  --expected-category oolong_pairs=nonmonotonic_predicate --out report.md
+```
+
+The report has a table per benchmark and model:
+- **Per condition:** mean score with a 95% bootstrap CI, solve rate, non-ok tasks, and the paired difference against the reference on shared tasks (paired-bootstrap CI, wins/ties/losses, exact sign test). It also shows the depth actually used, the share of tasks that really called `rlm_query`, and cost and latency per task.
+- **Routing:** category and depth distributions, fallback rate, and accuracy against `--expected-category`.
+- **Verification:** the draft→final contingency within each run (recovered / regressed / preserved / still wrong) and the mean score change.
+
 ### Interpretation and known limitations
 
 - Local REPL execution and prompt restrictions do not provide operating-system network isolation. Use an appropriately isolated environment if required by your evaluation.
@@ -94,7 +150,7 @@ The Phase-B, pilot, and scaling-sweep runners that produced the paper's numbers 
 
 - **CodeQA** (`research/eval/codeqa.py`): `score_answer` extracts one choice (bare answer, then the last `FINAL(x)`, then the last labeled choice, then a unique standalone digit) and compares it once. The earlier scorer returned correct if *any* of several patterns matched the gold choice, so an answer naming two choices, or containing the article "a" when the gold was A, could count as correct. It is kept as `score_answer_lenient` only to measure that effect on past results.
 - **OOLONG-Pairs** (`research/eval/oolong_pairs.py`): only `(a, b)` / `[a, b]` pairs, or lines holding exactly two IDs, count as predictions. Numbers in prose such as "1,234 pairs" and self-pairs are ignored. `score_pairs_by_membership` scores large contexts without building the gold set and matches `score_pairs` exactly.
-- **Scaling sweep** (`run_scaling_sweep.py`): it now uses the official task predicates. Its earlier hand-written copy had wrong predicates for Tasks 8, 15, and 17: a perfect answer scored F1 0.59, 0.18, and 0.36 on a synthetic check. It also over-counted asymmetric gold pairs when a user was in both sets.
+- **Scaling sweep** (`research/legacy/run_scaling_sweep.py`): it now uses the official task predicates. Its earlier hand-written copy had wrong predicates for Tasks 8, 15, and 17: a perfect answer scored F1 0.59, 0.18, and 0.36 on a synthetic check. It also over-counted asymmetric gold pairs when a user was in both sets.
 - **LongCoT** (`research/eval/longcot.py`): one normalization (prefix `solution = ` when absent), then the official verifier. Its LLM-judge fallback is off by default so scores are deterministic.
 
 ## Local checks
@@ -112,11 +168,14 @@ The full offline suite passes (tests for Docker, Modal, and other optional sandb
 - `paper_mode=True` controls tool exposure only: `llm_query` at depth >= 1, `rlm_query` only when recursion is enabled, and no `SHOW_VARS` or batched helpers. At depth 0 no LM function is exposed.
 - A REPL cell submits when `answer["ready"]` is truthy at the end of the cell; the content at that point is the submission.
 - `LocalREPL(execution_timeout=...)` (default 90 s) now returns control when a cell runs too long. Pure-Python loops are interrupted; a cell blocked in a C call stops when that call returns.
+- Usage accounting: `LMHandler.get_usage_summary()` sums clients that share a model name. Root and sub-calls usually use the same model with different reasoning effort. Before this fix, the root model's tokens were dropped. A completion's usage also includes `rlm_query` children (child RLMs and max-depth fallbacks), which run on separate clients.
+- The OOLONG task instruction stated "3182 questions" for every context window. The ablation runner substitutes the actual line count.
 
 ## Code layout
 
 - `rlm/`: execution core, model clients, environments, prompts, and guardrails.
-- `research/eval/`: benchmark loaders, scoring, and experimental runners.
+- `research/eval/`: benchmark loaders and scoring, the ablation runner (`run_ablation.py`, `conditions.py`, `benchmarks.py`, `fake_lm.py`), and its analysis (`analyze_ablation.py`).
+- `research/legacy/`: the runners behind the submitted paper, kept for provenance (not runnable).
 - `tests/` and `research/tests/`: local tests.
 - `examples/`, `docs/`, and `visualizer/`: usage examples and supporting tools.
 - `third_party/longcot/`: upstream LongCoT verifier source and license; no data.
