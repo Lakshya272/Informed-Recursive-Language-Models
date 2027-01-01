@@ -1,7 +1,7 @@
 """Regression tests for harness bugs that affected baseline runs.
 
 Covers: opt-in coverage gate, end-of-cell answer capture, stale answer.txt,
-effective execution timeouts, depth-0 tool exposure, and the M2 query text.
+effective execution timeouts, and depth-0 tool exposure.
 """
 
 import time
@@ -171,32 +171,3 @@ def test_paper_mode_rlm_query_requires_recursion_callback():
     finally:
         without.cleanup()
         with_cb.cleanup()
-
-
-# ---------------------------------------------------------------------------
-# M2 sees the question, not the context payload
-# ---------------------------------------------------------------------------
-
-
-def test_m2_receives_root_prompt_as_query_text():
-    seen: dict[str, str] = {}
-
-    def fake_evaluate(**kwargs):
-        from rlm.guardrails.m2_intercepts import M2InterceptResult
-
-        seen["query_text"] = kwargs["query_text"]
-        return M2InterceptResult(should_bounce=False)
-
-    with (
-        patch.object(rlm_module, "get_client") as get_client,
-        patch("rlm.guardrails.m2_intercepts.evaluate_m2_intercept", side_effect=fake_evaluate),
-    ):
-        get_client.return_value = _mock_lm([_final("ok")])
-        RLM(
-            backend="openai",
-            backend_kwargs={"model_name": "m"},
-            enable_m2=True,
-            m1_m2_context_metadata={"context_type": "codebase"},
-        ).completion("HUGE CONTEXT " * 100, root_prompt="Does this repo support X?")
-
-    assert seen["query_text"] == "Does this repo support X?"

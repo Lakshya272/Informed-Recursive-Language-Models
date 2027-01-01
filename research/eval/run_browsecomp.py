@@ -29,6 +29,7 @@ from datasets import load_dataset
 from rlm import RLM
 from rlm.logger import RLMLogger
 from rlm.utils.prompts import get_contract_prompt
+from rlm.guardrails import QueryRouter, TargetedVerifier
 
 OPENAI_HARDENED_SUFFIX = """
 Output-format constraint:
@@ -220,9 +221,8 @@ def main():
 
         root_prompt = f"Question: {q_text}\nFind the exact and definitive answer using the pre-loaded documents."
 
-        # Setup RLM
-        enable_m1 = (args.method == "informed_recursion")
-        enable_m2 = (args.method == "informed_recursion")
+        # Setup RLM. Informed recursion = LLM router (sets depth + advisory) + targeted verifier.
+        informed = args.method == "informed_recursion"
 
         b_kwargs = {
             "model_name": args.model_name,
@@ -241,13 +241,10 @@ def main():
             "max_retries": 5,
         }
 
-        ctx_meta = {
-            "structure": "browsecomp_docs",
-            "benchmark": "browsecomp",
-            "num_docs": len(docs),
+        sys_prompt = get_contract_prompt(1) + "\n\n" + OPENAI_HARDENED_SUFFIX
+        prompts_by_depth = {
+            d: get_contract_prompt(d) + "\n\n" + OPENAI_HARDENED_SUFFIX for d in (0, 1, 2)
         }
-
-        sys_prompt = get_contract_prompt(2 if enable_m1 else 1) + "\n\n" + OPENAI_HARDENED_SUFFIX
 
         rlm = RLM(
             backend="openai",
@@ -256,12 +253,11 @@ def main():
             other_backend_kwargs=[sub_kwargs],
             environment="local",
             environment_kwargs={"setup_code": "documents = context"},
-            max_depth=2 if enable_m1 else 1,
+            max_depth=1,
             max_iterations=25,
-            enable_m1=enable_m1,
-            enable_m2=enable_m2,
-            m1_mode="rules",
-            m1_m2_context_metadata=ctx_meta if (enable_m1 or enable_m2) else {},
+            router=QueryRouter(mode="llm") if informed else None,
+            verifier=TargetedVerifier() if informed else None,
+            system_prompt_by_depth=prompts_by_depth if informed else None,
             paper_mode=True,
             custom_system_prompt=sys_prompt,
             logger=None,

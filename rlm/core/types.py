@@ -74,9 +74,36 @@ class ModelUsageSummary:
         )
 
 
+def add_model_usage(a: ModelUsageSummary, b: ModelUsageSummary) -> ModelUsageSummary:
+    """Sum two usage records for the same model (cost stays None only if both are None)."""
+    if a.total_cost is None and b.total_cost is None:
+        cost = None
+    else:
+        cost = (a.total_cost or 0.0) + (b.total_cost or 0.0)
+    return ModelUsageSummary(
+        total_calls=(a.total_calls or 0) + (b.total_calls or 0),
+        total_input_tokens=(a.total_input_tokens or 0) + (b.total_input_tokens or 0),
+        total_output_tokens=(a.total_output_tokens or 0) + (b.total_output_tokens or 0),
+        total_cost=cost,
+        total_thought_tokens=(a.total_thought_tokens or 0) + (b.total_thought_tokens or 0),
+        thoughts_source=a.thoughts_source or b.thoughts_source,
+    )
+
+
 @dataclass
 class UsageSummary:
     model_usage_summaries: dict[str, ModelUsageSummary]
+
+    @classmethod
+    def merge(cls, *summaries: "UsageSummary | None") -> "UsageSummary":
+        """Sum several summaries; models that appear in more than one are added, not replaced."""
+        merged: dict[str, ModelUsageSummary] = {}
+        for summary in summaries:
+            if summary is None:
+                continue
+            for model, usage in summary.model_usage_summaries.items():
+                merged[model] = add_model_usage(merged[model], usage) if model in merged else usage
+        return cls(model_usage_summaries=merged)
 
     @property
     def total_calls(self) -> int:
@@ -156,6 +183,12 @@ class RLMChatCompletion:
     coverage_at_final: float | None = None
     bounce_triggered: bool = False
     bounce_resulted_in_more_processing: bool = False
+    # Informed-recursion records (root completions only).
+    routing: dict | None = None  # RoutingDecision.to_dict()
+    verification: dict | None = None  # VerificationRecord.to_dict()
+    call_counts: dict | None = None  # {"llm_query": n, "rlm_query": m} issued by the root REPL
+    iterations: int | None = None  # root turns used
+    max_depth_used: int | None = None  # recursion depth actually applied
 
     def to_dict(self):
         out = {
@@ -177,6 +210,10 @@ class RLMChatCompletion:
             out["bounce_triggered"] = self.bounce_triggered
         if self.bounce_resulted_in_more_processing:
             out["bounce_resulted_in_more_processing"] = self.bounce_resulted_in_more_processing
+        for key in ("routing", "verification", "call_counts", "iterations", "max_depth_used"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
         return out
 
     @classmethod
@@ -193,6 +230,11 @@ class RLMChatCompletion:
             coverage_at_final=data.get("coverage_at_final"),
             bounce_triggered=data.get("bounce_triggered", False),
             bounce_resulted_in_more_processing=data.get("bounce_resulted_in_more_processing", False),
+            routing=data.get("routing"),
+            verification=data.get("verification"),
+            call_counts=data.get("call_counts"),
+            iterations=data.get("iterations"),
+            max_depth_used=data.get("max_depth_used"),
         )
 
 

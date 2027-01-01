@@ -8,6 +8,7 @@ import asyncio
 import time
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from threading import Thread
+from typing import Any
 
 from rlm.clients.base_lm import BaseLM
 from rlm.core.comms_utils import LMRequest, LMResponse, socket_recv, socket_send
@@ -238,17 +239,15 @@ class LMHandler:
         return False
 
     def get_usage_summary(self) -> UsageSummary:
-        """Get the usage summary for all clients, merged into a single dict."""
-        merged = {}
-        # Include default client
-        default_summary = self.default_client.get_usage_summary()
-        merged.update(default_summary.model_usage_summaries)
-        # Include other backend client if it exists
-        if self.other_backend_client is not None:
-            other_summary = self.other_backend_client.get_usage_summary()
-            merged.update(other_summary.model_usage_summaries)
-        # Include all registered clients
-        for client in self.clients.values():
-            client_summary = client.get_usage_summary()
-            merged.update(client_summary.model_usage_summaries)
-        return UsageSummary(model_usage_summaries=merged)
+        """Usage of every client, each counted once.
+
+        Root and sub-call clients often use the same model name (same model,
+        different reasoning effort). Their usage is summed; an earlier version
+        merged by model name and kept only the last client, which dropped all
+        root-model tokens from the reported usage.
+        """
+        clients: list[BaseLM] = []
+        for client in [self.default_client, self.other_backend_client, *self.clients.values()]:
+            if client is not None and all(client is not c for c in clients):
+                clients.append(client)
+        return UsageSummary.merge(*(client.get_usage_summary() for client in clients))
