@@ -36,17 +36,113 @@ class OolongPairsTask:
         return f"pairs_task_{self.task_id:02d}"
 
 
+_BRACKETED_PAIR = re.compile(r"[(\[]\s*(\d+)\s*,\s*(\d+)\s*[)\]]")
+_LINE_PAIR = re.compile(r"^\s*(\d+)\s*[,\t ]\s*(\d+)\s*,?\s*$", re.MULTILINE)
+
+
 def parse_predicted_pairs(text: str) -> set[tuple[str, str]]:
-    """Extract all (user_id_1, user_id_2) pairs from model response.
-    
-    Normalizes each pair to (min_id, max_id) so ordering within a pair does not affect set matching.
+    """Extract (user_id_1, user_id_2) pairs from a model response.
+
+    Accepts ``(a, b)`` / ``[a, b]`` pairs anywhere in the text; if there are none,
+    falls back to lines that contain exactly two IDs (``a, b``). Bare numbers in
+    prose ("found 1,234 pairs") are not pairs. Self-pairs are dropped because the
+    gold set never contains them. Each pair is normalized to (lower, higher).
     """
+    if not text:
+        return set()
+    matches = _BRACKETED_PAIR.findall(text)
+    if not matches:
+        matches = _LINE_PAIR.findall(text)
     pairs = set()
-    matches = re.findall(r"\(?\s*(\d+)\s*,\s*(\d+)\s*\)?", text)
     for u1, u2 in matches:
-        pair = (min(u1, u2, key=lambda x: int(x)), max(u1, u2, key=lambda x: int(x)))
+        if int(u1) == int(u2):
+            continue
+        pair = (min(u1, u2, key=int), max(u1, u2, key=int))
         pairs.add(pair)
     return pairs
+
+
+def task_definitions() -> list[dict[str, Any]]:
+    """Public accessor for the 20 official task definitions (query + predicates)."""
+    return _build_task_definitions()
+
+
+def parse_labeled_users(labeled_context: str) -> dict[str, list[dict[str, Any]]]:
+    """Group the labeled context lines by user ID (used only for scoring)."""
+    pattern = re.compile(
+        r"Date:\s*(.*?)\s*\|\|\s*User:\s*(.*?)\s*\|\|\s*Instance:\s*(.*?)\s*\|\|\s*Label:\s*(.*)"
+    )
+    users_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for line in labeled_context.split("\n"):
+        m = pattern.match(line.strip())
+        if m:
+            users_map[m.group(2).strip()].append(
+                {
+                    "date": dateutil.parser.parse(m.group(1)).date(),
+                    "user": m.group(2).strip(),
+                    "instance": m.group(3).strip(),
+                    "label": m.group(4).strip(),
+                }
+            )
+    return users_map
+
+
+def gold_membership(
+    definition: dict[str, Any], users_map: dict[str, list[dict[str, Any]]]
+) -> tuple[set[str], set[str]]:
+    """Return the user sets (A, B) that define a task's gold pairs.
+
+    For symmetric tasks A == B == the users satisfying the predicate.
+    """
+    if definition["type"] == "symmetric":
+        valid = {u for u, insts in users_map.items() if definition["pred"](insts)}
+        return valid, valid
+    users_a = {u for u, insts in users_map.items() if definition["pred_a"](insts)}
+    users_b = {u for u, insts in users_map.items() if definition["pred_b"](insts)}
+    return users_a, users_b
+
+
+def count_gold_pairs(users_a: set[str], users_b: set[str]) -> int:
+    """Number of unordered pairs {x, y}, x != y, with x in A and y in B (or vice versa).
+
+    Ordered pairs (x in A, y in B, x != y) number |A||B| - |A∩B|. A pair whose two
+    users are both in A∩B is counted twice there, so subtract C(|A∩B|, 2) once.
+    """
+    both = len(users_a & users_b)
+    return len(users_a) * len(users_b) - both - both * (both - 1) // 2
+
+
+def score_pairs_by_membership(
+    pred_pairs: set[tuple[str, str]], users_a: set[str], users_b: set[str]
+) -> dict[str, float]:
+    """Exact precision/recall/F1 without materializing the gold pair set.
+
+    Gives the same numbers as ``score_pairs(pred, gold)`` for the gold set built by
+    ``load_pairs_tasks``, in O(|pred| + |users|) memory, so it scales to 1M+ contexts.
+    """
+    gold_count = count_gold_pairs(users_a, users_b)
+    tp = 0
+    for u1, u2 in pred_pairs:
+        if u1 == u2:
+            continue
+        if (u1 in users_a and u2 in users_b) or (u1 in users_b and u2 in users_a):
+            tp += 1
+    if not pred_pairs and gold_count == 0:
+        precision = recall = f1 = 1.0
+    elif not pred_pairs or gold_count == 0:
+        precision = recall = f1 = 0.0
+    else:
+        precision = tp / len(pred_pairs)
+        recall = tp / gold_count
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    return {
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "true_positives": float(tp),
+        "pred_count": float(len(pred_pairs)),
+        "gold_count": float(gold_count),
+    }
 
 
 def score_pairs(

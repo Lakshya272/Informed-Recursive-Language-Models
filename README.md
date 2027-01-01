@@ -83,6 +83,13 @@ Use a fresh output directory for each condition. The Pairs runner accepts `--dep
 - Local REPL execution and prompt restrictions do not provide operating-system network isolation. Use an appropriately isolated environment if required by your evaluation.
 - Experiment outputs are intentionally absent, and this package alone cannot reproduce historical result tables without the corresponding datasets, provider access, and execution artifacts.
 
+### Scoring rules
+
+- **CodeQA** (`research/eval/codeqa.py`): `score_answer` extracts one choice (bare answer, then the last `FINAL(x)`, then the last labeled choice, then a unique standalone digit) and compares it once. The earlier scorer returned correct if *any* of several patterns matched the gold choice, so an answer naming two choices, or containing the article "a" when the gold was A, could count as correct. It is kept as `score_answer_lenient` only to measure that effect on past results.
+- **OOLONG-Pairs** (`research/eval/oolong_pairs.py`): only `(a, b)` / `[a, b]` pairs, or lines holding exactly two IDs, count as predictions. Numbers in prose such as "1,234 pairs" and self-pairs are ignored. `score_pairs_by_membership` scores large contexts without building the gold set and matches `score_pairs` exactly.
+- **Scaling sweep** (`run_scaling_sweep.py`): it now uses the official task predicates. Its earlier hand-written copy had wrong predicates for Tasks 8, 15, and 17: a perfect answer scored F1 0.59, 0.18, and 0.36 on a synthetic check. It also over-counted asymmetric gold pairs when a user was in both sets.
+- **LongCoT** (`research/eval/longcot.py`): one normalization (prefix `solution = ` when absent), then the official verifier. Its LLM-judge fallback is off by default so scores are deterministic.
+
 ## Local checks
 
 ```bash
