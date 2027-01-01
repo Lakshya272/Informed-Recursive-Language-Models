@@ -80,6 +80,7 @@ class RLM:
         orchestrator: bool = True,
         user_prologue: str | None = None,
         paper_mode: bool = False,
+        coverage_gate: bool = False,
         enable_m1_m2: bool = False,
         enable_m1: bool | None = None,
         enable_m2: bool | None = None,
@@ -124,6 +125,12 @@ class RLM:
             on_subcall_complete: Callback fired when a child RLM completes. Args: (depth, model, duration, error_or_none).
             on_iteration_start: Callback fired when an iteration starts. Args: (depth, iteration_num).
             on_iteration_complete: Callback fired when an iteration completes. Args: (depth, iteration_num, duration).
+            paper_mode: If True, the REPL exposes only the tools described in the RLM paper's
+                Appendix C prompts (``llm_query`` at depth >= 1, ``rlm_query`` only when recursion is
+                enabled; no ``SHOW_VARS`` or batched helpers). It does not change finalization.
+            coverage_gate: If True, the first finalization is bounced once when fewer than 95% of
+                the context lines were sent to sub-calls. Off by default: it is an experimental
+                intervention, not part of the baseline RLM loop.
         """
         # Sampling args plumbed into backend_kwargs / other_backend_kwargs
         # before the clients are constructed, so they reach the chat-completions
@@ -186,6 +193,7 @@ class RLM:
         self.system_prompt = custom_system_prompt if custom_system_prompt else RLM_SYSTEM_PROMPT
         self.orchestrator = orchestrator
         self.paper_mode = paper_mode
+        self.coverage_gate = coverage_gate
         self.enable_m1 = enable_m1 if enable_m1 is not None else enable_m1_m2
         self.enable_m2 = enable_m2 if enable_m2 is not None else enable_m1_m2
         self.enable_m1_m2 = self.enable_m1 or self.enable_m2
@@ -484,10 +492,15 @@ class RLM:
                     if final_answer is not None and self.enable_m2 and m2_state is not None and m2_state.can_intercept():
                         from rlm.guardrails.m2_intercepts import evaluate_m2_intercept
                         subcalls = getattr(lm_handler, "subcall_records", None)
-                        prompt_str = prompt if isinstance(prompt, str) else str(prompt)
+                        # The checks inspect the question, not the context payload.
+                        query_str = (
+                            str(root_prompt)
+                            if root_prompt
+                            else (prompt if isinstance(prompt, str) else str(prompt))
+                        )
                         m2_res = evaluate_m2_intercept(
                             state=m2_state,
-                            query_text=prompt_str,
+                            query_text=query_str,
                             draft_answer=final_answer,
                             turn=i + 1,
                             disagreeing_items=self.m2_boundary_disagreements,
@@ -530,8 +543,8 @@ class RLM:
 
                             continue
 
-                    # Coverage-gated soft finalization check (Step 4)
-                    if final_answer is not None and not self.paper_mode:
+                    # Coverage-gated soft finalization check (opt-in, see ``coverage_gate``)
+                    if final_answer is not None and self.coverage_gate:
                         cov = (
                             environment.get_coverage_status()
                             if hasattr(environment, "get_coverage_status")
@@ -1058,6 +1071,7 @@ class RLM:
             on_subcall_start=self.on_subcall_start,
             on_subcall_complete=self.on_subcall_complete,
             paper_mode=self.paper_mode,
+            coverage_gate=self.coverage_gate,
         )
         try:
             result = child.completion(prompt, root_prompt=query or None)

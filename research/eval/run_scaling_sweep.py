@@ -35,7 +35,12 @@ if str(REPO_ROOT) not in sys.path:
 from rlm import RLM
 from rlm.logger import RLMLogger
 from rlm.utils.prompts import get_contract_prompt
-from research.eval.oolong_pairs import parse_predicted_pairs
+from research.eval.oolong_pairs import (
+    gold_membership,
+    parse_predicted_pairs,
+    score_pairs_by_membership,
+    task_definitions,
+)
 from research.eval.oolong import score_answer, OolongTask, QUESTION_INSTRUCTION
 
 STRATIFIED_PAIRS_TASKS = [1, 2, 3, 6, 8, 15, 17, 18, 19, 20]
@@ -73,71 +78,30 @@ The context dataset is already pre-loaded into the Python variable `context` in 
 """.strip()
 
 
+_PAIRS_DEFINITIONS = {d["id"]: d for d in task_definitions()}
+
+
 def score_pairs_fast(task_id: int, pred_pairs: Set[Tuple[str, str]], users_map: Dict[str, List[Dict[str, Any]]], user_ids: List[str]) -> Dict[str, float]:
-    """Computes exact precision, recall, and F1 in O(1) memory without generating full Cartesian sets."""
-    import datetime
+    """Exact precision, recall, and F1 without generating the full Cartesian gold set.
 
-    # Predicate definitions matching Appendix D.1
-    symmetric_preds = {
-        1: lambda insts: any(i["label"] in ("numeric value", "location") for i in insts),
-        2: lambda insts: any(i["label"] in ("entity", "human being") for i in insts),
-        3: lambda insts: any(i["label"] in ("description and abstract concept", "abbreviation") for i in insts),
-        6: lambda insts: any(i["label"] in ("location", "abbreviation") for i in insts),
-        8: lambda insts: any(i["label"] in ("human being", "numeric value") for i in insts) and any(i["label"] in ("description and abstract concept", "abbreviation") for i in insts),
+    Uses the official task predicates from ``oolong_pairs.task_definitions()``, the same
+    ones that produce the query text the model sees. An earlier hand-written copy here
+    had wrong predicates for Tasks 8, 15, and 17 and over-counted asymmetric gold pairs
+    whose two users were both in A and B, which lowered recall.
+    """
+    definition = _PAIRS_DEFINITIONS.get(task_id)
+    if definition is None:
+        return {"precision": 0.0, "recall": 0.0, "f1": 0.0, "tp": 0, "pred_count": len(pred_pairs), "gold_count": 0}
+    users_a, users_b = gold_membership(definition, {u: users_map[u] for u in user_ids})
+    m = score_pairs_by_membership(pred_pairs, users_a, users_b)
+    return {
+        "precision": m["precision"],
+        "recall": m["recall"],
+        "f1": m["f1"],
+        "tp": int(m["true_positives"]),
+        "pred_count": int(m["pred_count"]),
+        "gold_count": int(m["gold_count"]),
     }
-
-    asymmetric_preds = {
-        15: (
-            lambda insts: any(i["label"] == "abbreviation" for i in insts) and any(i["label"] == "numeric value" for i in insts),
-            lambda insts: sum(1 for i in insts if i["label"] == "human being") == 1 and any(i["label"] == "entity" for i in insts),
-        ),
-        17: (
-            lambda insts: sum(1 for i in insts if i["label"] == "numeric value") >= 1 and any(i["label"] == "description and abstract concept" for i in insts),
-            lambda insts: sum(1 for i in insts if i["label"] == "location") == 1 and any(i["label"] == "abbreviation" for i in insts),
-        ),
-        18: (
-            lambda insts: any(i["label"] == "abbreviation" for i in insts) and sum(1 for i in insts if i["label"] == "human being") == 1,
-            lambda insts: any(i["label"] == "entity" for i in insts) and any(i["label"] == "numeric value" for i in insts),
-        ),
-        19: (
-            lambda insts: sum(1 for i in insts if i["label"] == "location") >= 2 and any(i["label"] == "entity" for i in insts),
-            lambda insts: sum(1 for i in insts if i["label"] == "description and abstract concept") == 1 and sum(1 for i in insts if i["label"] == "abbreviation") == 1,
-        ),
-        20: (
-            lambda insts: any(i["label"] == "numeric value" for i in insts) and any(i["label"] == "human being" for i in insts),
-            lambda insts: any(i["label"] == "location" for i in insts) and any(i["label"] == "entity" for i in insts) and sum(1 for i in insts if i["label"] == "abbreviation") == 1,
-        ),
-    }
-
-    if task_id in symmetric_preds:
-        pred_fn = symmetric_preds[task_id]
-        valid_users = {u for u in user_ids if pred_fn(users_map[u])}
-        n_valid = len(valid_users)
-        gold_count = n_valid * (n_valid - 1) // 2
-
-        tp = 0
-        for u1, u2 in pred_pairs:
-            if u1 in valid_users and u2 in valid_users and u1 != u2:
-                tp += 1
-    elif task_id in asymmetric_preds:
-        p_a, p_b = asymmetric_preds[task_id]
-        valid_a = {u for u in user_ids if p_a(users_map[u])}
-        valid_b = {u for u in user_ids if p_b(users_map[u])}
-        intersect = valid_a & valid_b
-        gold_count = len(valid_a) * len(valid_b) - len(intersect)
-
-        tp = 0
-        for u1, u2 in pred_pairs:
-            if u1 != u2:
-                if (u1 in valid_a and u2 in valid_b) or (u2 in valid_a and u1 in valid_b):
-                    tp += 1
-    else:
-        return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
-
-    prec = tp / len(pred_pairs) if pred_pairs else 0.0
-    rec = tp / gold_count if gold_count else 0.0
-    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
-    return {"precision": prec, "recall": rec, "f1": f1, "tp": tp, "pred_count": len(pred_pairs), "gold_count": gold_count}
 
 
 def load_stratified_oolong_tasks(context_len_str: str) -> List[OolongTask]:
@@ -390,9 +354,12 @@ def run_oolong_pairs_sweep(
         users_map[item["user"]].append(item)
     user_ids = sorted(list(users_map.keys()), key=lambda x: int(x))
 
-    # Load task queries from oolong_pairs
-    from research.eval.oolong_pairs import load_pairs_tasks
-    ref_tasks = {t.task_id: t for t in load_pairs_tasks(REPO_ROOT / "oolong_32k_context_0.json")}
+    # Task queries come from the official definitions (no 32K file needed).
+    from types import SimpleNamespace
+    ref_tasks = {
+        d["id"]: SimpleNamespace(title=d["title"], root_prompt=f"Question: {d['query']}")
+        for d in task_definitions()
+    }
 
     # Select stratified tasks (5 tasks for >= 512k, 10 tasks for < 512k)
     active_pairs_tasks = STRATIFIED_PAIRS_TASKS_HALVED if CONTEXT_LEN_MAP[context_len] >= 524288 else STRATIFIED_PAIRS_TASKS
@@ -534,7 +501,7 @@ def run_oolong_pairs_sweep(
         }
         with open(results_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
-        print(f"[{idx}/{len(STRATIFIED_PAIRS_TASKS)}] Task {tid}: F1={f1:.4f} (P={eval_metrics['precision']:.4f}, R={eval_metrics['recall']:.4f}) | Cost=${cost:.4f} | Time={time.time()-t0:.1f}s")
+        print(f"[{idx}/{len(active_pairs_tasks)}] Task {tid}: F1={f1:.4f} (P={eval_metrics['precision']:.4f}, R={eval_metrics['recall']:.4f}) | Cost=${cost:.4f} | Time={time.time()-t0:.1f}s")
 
     mean_f1 = sum(scores) / len(scores) if scores else 0.0
     mean_cost = sum(costs) / len(costs) if costs else 0.0

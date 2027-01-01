@@ -83,16 +83,28 @@ Use a fresh output directory for each condition. The Pairs runner accepts `--dep
 - Local REPL execution and prompt restrictions do not provide operating-system network isolation. Use an appropriately isolated environment if required by your evaluation.
 - Experiment outputs are intentionally absent, and this package alone cannot reproduce historical result tables without the corresponding datasets, provider access, and execution artifacts.
 
+### Scoring rules
+
+- **CodeQA** (`research/eval/codeqa.py`): `score_answer` extracts one choice (bare answer, then the last `FINAL(x)`, then the last labeled choice, then a unique standalone digit) and compares it once. The earlier scorer returned correct if *any* of several patterns matched the gold choice, so an answer naming two choices, or containing the article "a" when the gold was A, could count as correct. It is kept as `score_answer_lenient` only to measure that effect on past results.
+- **OOLONG-Pairs** (`research/eval/oolong_pairs.py`): only `(a, b)` / `[a, b]` pairs, or lines holding exactly two IDs, count as predictions. Numbers in prose such as "1,234 pairs" and self-pairs are ignored. `score_pairs_by_membership` scores large contexts without building the gold set and matches `score_pairs` exactly.
+- **Scaling sweep** (`run_scaling_sweep.py`): it now uses the official task predicates. Its earlier hand-written copy had wrong predicates for Tasks 8, 15, and 17: a perfect answer scored F1 0.59, 0.18, and 0.36 on a synthetic check. It also over-counted asymmetric gold pairs when a user was in both sets.
+- **LongCoT** (`research/eval/longcot.py`): one normalization (prefix `solution = ` when absent), then the official verifier. Its LLM-judge fallback is off by default so scores are deterministic.
+
 ## Local checks
 
 ```bash
 python -m compileall -q rlm research tests
-python -m pytest tests/test_types.py tests/test_parsing.py tests/test_imports.py
+python -m pytest tests research/tests
 ```
 
-The full suite includes optional-environment and provider-specific tests. See `tests/README.md` and the code for their requirements.
+The full offline suite passes (tests for Docker, Modal, and other optional sandboxes are skipped when those environments are unavailable). Provider access and complete benchmark executions are not covered by the tests.
 
-In local offline checks, the three test modules above passed 71 tests with three skips; the guardrail, LM-handler, and trajectory modules passed 23 tests when run separately. Running those groups together produced two guardrail failures caused by test-order-dependent module reloading. One additional test in `research/tests/test_vertex_gemini.py` fails against the current client configuration, both in this copy and in the source working tree. Provider access and complete benchmark executions were not tested as part of this package preparation.
+### Harness behavior worth knowing
+
+- The coverage gate (a one-time bounce when under 95% of context lines were sent to sub-calls) is opt-in via `RLM(coverage_gate=True)`. Before this was fixed it ran on every non-`paper_mode` run.
+- `paper_mode=True` controls tool exposure only: `llm_query` at depth >= 1, `rlm_query` only when recursion is enabled, and no `SHOW_VARS` or batched helpers. At depth 0 no LM function is exposed.
+- A REPL cell submits when `answer["ready"]` is truthy at the end of the cell; the content at that point is the submission.
+- `LocalREPL(execution_timeout=...)` (default 90 s) now returns control when a cell runs too long. Pure-Python loops are interrupted; a cell blocked in a C call stops when that call returns.
 
 ## Code layout
 

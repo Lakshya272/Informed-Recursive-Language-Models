@@ -103,14 +103,17 @@ class VertexOpenAIClientTests(unittest.TestCase):
             )
 
         self.assertIn("```repl", result)
-        factory.assert_called_once_with(
-            api_key="test",
-            base_url=(
-                "https://aiplatform.googleapis.com/v1/projects/test-project/"
-                "locations/global/endpoints/openapi"
-            ),
-            timeout=300.0,
+        factory.assert_called_once()
+        ctor = factory.call_args.kwargs
+        self.assertEqual(
+            ctor["base_url"],
+            "https://aiplatform.googleapis.com/v1/projects/test-project/"
+            "locations/global/endpoints/openapi",
         )
+        # A non-OAuth key is sent as X-Goog-Api-Key, not as a bearer token.
+        self.assertEqual(ctor["api_key"], "none")
+        self.assertEqual(ctor["http_client"].headers["X-Goog-Api-Key"], "test")
+        self.assertEqual(ctor["max_retries"], 3)
         request = fake.chat.completions.create.call_args.kwargs
         self.assertEqual(request["model"], "google/gemini-3.8-flash")
         self.assertEqual(request["messages"][0]["role"], "system")

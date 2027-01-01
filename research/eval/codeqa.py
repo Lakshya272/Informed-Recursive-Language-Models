@@ -125,8 +125,66 @@ def load_tasks(
     return tasks
 
 
+_BARE_CHOICE = re.compile(r"""^[\s'"`(\[{*]*(?:choice|option|answer)?\s*[:=]?\s*([0-3]|[A-D])[\s'"`)\]}.*]*$""", re.IGNORECASE)
+_FINAL_CHOICE = re.compile(r"FINAL(?:_VAR)?\s*\(\s*['\"]?([0-3A-D])['\"]?\s*\)")
+# Label words are case-insensitive; choice letters must be uppercase.
+_LABELED_CHOICE = re.compile(
+    r"(?i:final answer|answer|choice|option)\s*(?i:is)?\s*[:=]?\s*\(?['\"]?([0-3]|[A-D])\b"
+)
+_STANDALONE_DIGIT = re.compile(r"(?<![\w.])([0-3])(?![\w.])")
+
+
+def _to_index(value: str) -> str:
+    value = value.strip().upper()
+    return LETTER_TO_INDEX.get(value, value)
+
+
+def extract_choice(prediction_text: str) -> str | None:
+    """Extract one predicted choice index ("0"-"3") from a model answer, or None.
+
+    The rules are applied in order and the first that matches wins:
+    1. the whole answer is a single choice ("2", "(2)", "B", "Answer: 2");
+    2. the last ``FINAL(x)`` / ``FINAL_VAR(x)``;
+    3. the last labeled choice ("answer is 2", "Option: C"); letters must be uppercase
+       so English words such as "a" never count;
+    4. exactly one distinct standalone digit 0-3 in the text.
+    Otherwise the answer is ambiguous and None is returned.
+    """
+    if not prediction_text:
+        return None
+    text = str(prediction_text).strip()
+
+    bare = _BARE_CHOICE.match(text)
+    if bare:
+        return _to_index(bare.group(1))
+
+    finals = _FINAL_CHOICE.findall(text)
+    if finals:
+        return _to_index(finals[-1])
+
+    labeled = [m.group(1) for m in _LABELED_CHOICE.finditer(text)]
+    if labeled:
+        return _to_index(labeled[-1])
+
+    digits = set(_STANDALONE_DIGIT.findall(text))
+    if len(digits) == 1:
+        return digits.pop()
+    return None
+
+
 def score_answer(task: CodeQATask, prediction_text: str) -> float:
-    """Score model prediction against task gold choice."""
+    """Return 1.0 if the single extracted choice equals the gold index, else 0.0."""
+    predicted = extract_choice(prediction_text)
+    return 1.0 if predicted is not None and predicted == task.gold_index else 0.0
+
+
+def score_answer_lenient(task: CodeQATask, prediction_text: str) -> float:
+    """Historical scorer, kept only to quantify its effect on past results.
+
+    It returns 1.0 if *any* of several patterns matches the gold choice, so an
+    answer that names two different choices, or contains the article "a" when the
+    gold is A, can be scored correct. Do not use it for new results.
+    """
     if not prediction_text:
         return 0.0
 
